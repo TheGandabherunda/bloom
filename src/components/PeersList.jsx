@@ -29,10 +29,14 @@ const PeersList = () => {
 
   const handleKick = async (targetId) => {
     if (!stateDb) return;
-    const targetName = peerNames[targetId] || 'User';
+    const targetName = peerNames?.[targetId] || 'User';
 
-    // 1. Mark banned in stateDb and delete name/role entries
-    await stateDb.put('banned', targetId);
+    // 1. Mark banned in stateDb as a cumulative array and delete name/role entries
+    const prevBanned = stateDb.store?.['banned'];
+    const currentBannedList = Array.isArray(prevBanned) ? prevBanned : (prevBanned ? [prevBanned] : []);
+    const updatedBanned = [...new Set([...currentBannedList, targetId])];
+
+    await stateDb.put('banned', updatedBanned);
     await stateDb.put(`peer_name_${targetId}`, null);
     await stateDb.put(`peer_role_${targetId}`, null);
 
@@ -53,12 +57,13 @@ const PeersList = () => {
     }
   };
 
-  const bannedPeer = stateDb?.store?.['banned'];
+  const rawBanned = stateDb?.store?.['banned'];
+  const bannedList = Array.isArray(rawBanned) ? rawBanned : (rawBanned ? [rawBanned] : []);
   const allPeers = [...new Set([peerId, ...peers])]
     .filter(Boolean)
-    .filter(p => p !== bannedPeer && (peerNames[p] || p === peerId));
-  const isOwner = Boolean(isHost || peerRoles[peerId] === 'owner');
-  const canManage = Boolean(isOwner || peerRoles[peerId] === 'admin');
+    .filter(p => !bannedList.includes(p) && (peerNames?.[p] || p === peerId));
+  const isOwner = Boolean(isHost || peerRoles?.[peerId] === 'owner');
+  const canManage = Boolean(isOwner || peerRoles?.[peerId] === 'admin');
 
   if (loading || status === 'initializing') {
     return (
@@ -74,8 +79,8 @@ const PeersList = () => {
     <>
       <div className="flex-1 overflow-y-auto p-4 pb-12 space-y-2 no-scrollbar">
       {allPeers.map(p => {
-        const name = peerNames[p] || (p === peerId ? localStorage.getItem('bloom_name') : 'Unknown');
-        const role = (p === peerId && isHost) ? 'owner' : (peerRoles[p] || 'peer');
+        const name = peerNames?.[p] || (p === peerId ? localStorage.getItem('bloom_name') : 'Unknown');
+        const role = (p === peerId && isHost) ? 'owner' : (peerRoles?.[p] || 'peer');
         const color = getPeerColor(p);
         
         return (
@@ -167,9 +172,9 @@ const PeersList = () => {
             </button>
 
             <div className="mt-2 mb-8 text-center px-4">
-              <h3 className="text-2xl font-bold text-white tracking-tight truncate">Kick {peerNames[kickConfirmPeer] || 'Unknown'}?</h3>
+              <h3 className="text-2xl font-bold text-white tracking-tight truncate">Kick {peerNames?.[kickConfirmPeer] || 'Unknown'}?</h3>
               <p className="text-white/40 text-sm mt-3 leading-relaxed">
-                Are you sure you want to kick <strong className="text-white/80">{peerNames[kickConfirmPeer] || 'Unknown'}</strong>? They will be banned from this party.
+                Are you sure you want to kick <strong className="text-white/80">{peerNames?.[kickConfirmPeer] || 'Unknown'}</strong>? They will be banned from this party.
               </p>
             </div>
 
@@ -204,7 +209,7 @@ const PeersList = () => {
       <EditNameModal 
         isOpen={showEditName} 
         onClose={() => setShowEditName(false)} 
-        currentName={peerNames[peerId] || localStorage.getItem('bloom_name') || ''} 
+        currentName={peerNames?.[peerId] || localStorage.getItem('bloom_name') || ''} 
       />
     </>
   );

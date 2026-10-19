@@ -45,7 +45,7 @@ const groupMessages = (messages) => {
 
 const Chat = () => {
   const { chatDb, peerId, status, peerRoles, isHost, peers, roomId } = useOrbit();
-  const { addToQueue } = usePlayback();
+  const { addToQueue, playNotification } = usePlayback();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [showGifs, setShowGifs] = useState(false);
@@ -134,9 +134,7 @@ const Chat = () => {
       });
 
       if (isNewRemote && soundEnabledRef.current) {
-        const audio = new Audio('/assets/noti.mp3');
-        audio.volume = 0.5;
-        audio.play().catch(() => {});
+        playNotification?.('/assets/noti.mp3');
       }
       return;
     }
@@ -161,11 +159,9 @@ const Chat = () => {
       // Host shouldn't hear the notification sound
       if (peerRoles && peerId && peerRoles[peerId] === 'owner') return;
 
-      const audio = new Audio('/assets/noti.mp3');
-      audio.volume = 0.5;
-      audio.play().catch(() => {});
+      playNotification?.('/assets/noti.mp3');
     }
-  }, [peerId, peerRoles, roomId]);
+  }, [peerId, peerRoles, roomId, playNotification]);
 
   useEffect(() => {
     if (!chatDb || typeof chatDb.all !== 'function') return;
@@ -268,7 +264,11 @@ const Chat = () => {
 
   useEffect(() => {
     if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      const { scrollHeight, scrollTop, clientHeight } = scrollRef.current;
+      const isNearBottom = scrollHeight - scrollTop - clientHeight < 150;
+      if (isNearBottom) {
+        scrollRef.current.scrollTop = scrollHeight;
+      }
     }
   }, [messages]);
 
@@ -602,8 +602,11 @@ const Chat = () => {
         }
 
         if (ownerApproved) {
+          const alreadyResolved = resolvedRecsRef.current.has(msg.id);
           resolvedRecsRef.current.add(msg.id);
-          addToQueue(msg.track);
+          if (!alreadyResolved && addToQueue && msg.track) {
+            addToQueue(msg.track);
+          }
           chatDb.add({
             type: 'recommendation_status',
             recommendationId: msg.id,
@@ -635,8 +638,11 @@ const Chat = () => {
           ).length;
 
           if (agreeCount / totalPeers >= 0.5) {
+            const alreadyResolved = resolvedRecsRef.current.has(msg.id);
             resolvedRecsRef.current.add(msg.id);
-            addToQueue(msg.track);
+            if (!alreadyResolved && addToQueue && msg.track) {
+              addToQueue(msg.track);
+            }
             chatDb.add({
               type: 'recommendation_status',
               recommendationId: msg.id,

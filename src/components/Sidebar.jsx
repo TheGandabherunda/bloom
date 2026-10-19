@@ -25,7 +25,7 @@ const Sidebar = ({ activeTab = 'queue', setActiveTab, className = '' }) => {
         <button
           onClick={() => setActiveTab('peers')}
           title="Peers"
-          className={`w-10 h-10 shrink-0 flex items-center justify-center rounded-full transition-all ${activeTab === 'peers' ? 'bg-white/10 text-white shadow-inner bg-[var(--color-primary)]' : 'text-white/40 hover:text-white/70 hover:bg-white/5'}`}
+          className={`w-10 h-10 shrink-0 flex items-center justify-center rounded-full transition-all ${activeTab === 'peers' ? 'bg-white/10 text-white shadow-inner' : 'text-white/40 hover:text-white/70 hover:bg-white/5'}`}
         >
           <span className="material-symbols-rounded text-[26px] leading-none">people</span>
         </button>

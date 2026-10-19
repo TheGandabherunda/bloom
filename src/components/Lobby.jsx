@@ -43,6 +43,7 @@ const MiniProgressBar = React.memo(({ playerRef, duration }) => {
 const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }) => {
   const [rooms, setRooms] = useState({});
   const [searchQuery, setSearchQuery] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
   const [showCreate, setShowCreate] = useState(false);
   const [showImprints, setShowImprints] = useState(false);
   const [showEditName, setShowEditName] = useState(false);
@@ -67,9 +68,10 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
   const [locationCode, setLocationCode] = useState('...');
   const [currentTime, setCurrentTime] = useState(new Date());
   const [isInitializing, setIsInitializing] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   
   // Context hooks for mini-player
-  const { currentTrack, isPlaying, togglePlay, playNext, playPrev, playerRef, duration } = usePlayback();
+  const { currentTrack, isPlaying, togglePlay, playNext, playPrev, playerRef, duration, canControl } = usePlayback();
   const { status, stateDb, peerId, peerRoles, isHost } = useOrbit();
   const isHostUser = Boolean(minimizedConfig?.isHost || isHost || (peerId && peerRoles?.[peerId] === 'owner'));
   const currentRole = isHostUser ? 'owner' : (peerRoles ? peerRoles[peerId] || 'peer' : 'peer');
@@ -110,9 +112,13 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
   }, [minimizedConfig, stateDb]);
 
   useEffect(() => {
-    const initTimer = setTimeout(() => setIsInitializing(false), 2000);
+    setIsRefreshing(true);
+    const initTimer = setTimeout(() => {
+      setIsInitializing(false);
+      setIsRefreshing(false);
+    }, 1500);
     return () => clearTimeout(initTimer);
-  }, []);
+  }, [refreshKey]);
 
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
@@ -143,10 +149,11 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
 
   useEffect(() => {
     let sub = null;
-    let relays = [];
+    let isCancelled = false;
     
     const initLobby = async () => {
-      relays = await getUserRelays();
+      const relays = await getUserRelays();
+      if (isCancelled) return;
       console.log('[Lobby] Component mounted. Setting up beacon subscription for NIP-53 Live Activities on relays:', relays);
       // Subscribe to NIP-53 Live Activities (kind 30311)
       const filters = [{ kinds: [30311], limit: 100 }];
@@ -157,6 +164,7 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
         filters,
         {
         onevent(event) {
+          if (isCancelled) return;
           try {
             const dTag = event.tags.find(t => t[0] === 'd');
             const statusTag = event.tags.find(t => t[0] === 'status');
@@ -166,10 +174,10 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
               return;
             }
             
-            const roomId = dTag[1].replace('bloom-', '');
             let parsedContent = {};
             try { parsedContent = JSON.parse(event.content); } catch(e) {}
-            
+
+            const roomId = parsedContent.roomId || dTag[1];
             const activePeers = parsedContent.activePeers || (parsedContent.activePeerIds ? parsedContent.activePeerIds.length : 1);
             const beaconRoomName = parsedContent.roomName || (titleTag ? titleTag[1].replace('Bloom Room: ', '') : null);
             const finalBeaconRoomName = beaconRoomName && !beaconRoomName.startsWith('bloom-') ? beaconRoomName : 'Bloom Party';
@@ -211,14 +219,19 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
         }
       }
     );
+
+    if (isCancelled && sub && sub.close) {
+      sub.close();
+    }
   };
   initLobby();
 
   return () => {
+    isCancelled = true;
     console.log('[Lobby] Component unmounting, closing subscription.');
     if (sub && sub.close) sub.close();
   };
-}, []);
+}, [refreshKey]);
 
   const handleCreateSubmit = (e) => {
     e.preventDefault();
@@ -272,10 +285,12 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
             <button 
               onClick={() => {
                 setRooms({});
+                setRefreshKey(k => k + 1);
               }}
-              className="md:hidden text-white/50 hover:text-white p-2 transition-colors"
+              disabled={isRefreshing}
+              className={`md:hidden text-white/50 hover:text-white p-2 transition-colors ${isRefreshing ? 'opacity-50 pointer-events-none' : ''}`}
             >
-              <span className="material-symbols-rounded">refresh</span>
+              <span className={`material-symbols-rounded ${isRefreshing ? 'animate-spin' : ''}`}>refresh</span>
             </button>
             <button 
               onClick={() => setShowCreate(true)}
@@ -299,11 +314,15 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
 
         <div className="hidden md:flex items-center gap-3 z-20">
           <button 
-            onClick={() => setRooms({})}
+            onClick={() => {
+              setRooms({});
+              setRefreshKey(k => k + 1);
+            }}
+            disabled={isRefreshing}
             title="Refresh Parties"
-            className="text-white/40 hover:text-white transition-colors p-2 flex items-center justify-center rounded-full hover:bg-white/10"
+            className={`text-white/40 hover:text-white transition-colors p-2 flex items-center justify-center rounded-full hover:bg-white/10 ${isRefreshing ? 'opacity-50 pointer-events-none' : ''}`}
           >
-            <span className="material-symbols-rounded">refresh</span>
+            <span className={`material-symbols-rounded ${isRefreshing ? 'animate-spin' : ''}`}>refresh</span>
           </button>
           <button 
             onClick={() => setShowCreate(true)}
@@ -317,7 +336,7 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
       <div className="flex-1 overflow-y-auto p-4 md:p-8 z-10 flex flex-col">
         <div className="max-w-7xl mx-auto w-full flex-1 flex flex-col relative mt-8">
           
-          {isInitializing ? (
+          {(isInitializing || isRefreshing) ? (
             <div className="flex flex-col items-center gap-2 pb-20 w-full animate-fade-in">
               {Array(3).fill(0).map((_, i) => (
                 <React.Fragment key={i}>
@@ -499,7 +518,7 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
             </div>
 
             {/* Right: Controls */}
-            <div className="flex items-center gap-0 shrink-0 pr-1">
+            <div className={`flex items-center gap-0 shrink-0 pr-1 ${!canControl ? 'opacity-40 pointer-events-none' : ''}`}>
               <button
                 onClick={(e) => { e.stopPropagation(); playPrev(); }}
                 className="text-white/60 hover:text-white p-1 flex items-center justify-center rounded-full"

@@ -1,15 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { searchTracks } from '../services/musicApi';
 import { usePlayback } from '../context/PlaybackContext';
-import { useOrbit } from '../context/OrbitContext';
 import TrackCard from './TrackCard';
 import { TrackGridSkeleton } from './Skeleton';
 
 const Search = ({ query, onClose }) => {
-  const { loadTrack, addToQueue } = usePlayback();
-  const { peerId, peerRoles, isHost } = useOrbit();
-  const role = (peerId && isHost) ? 'owner' : (peerRoles[peerId] || 'peer');
-  const canControl = Boolean(isHost || role === 'owner' || role === 'admin');
+  const { loadTrack, addToQueue, canControl } = usePlayback();
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -60,7 +56,7 @@ const Search = ({ query, onClose }) => {
             <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-6">
               {results.map(track => (
                 <div key={track.id} className={!canControl ? 'opacity-50 pointer-events-none' : ''}>
-                  <TrackCard track={track} addToQueue={addToQueue} onClick={() => { if (canControl) { loadTrack(track, -1); onClose(); } }} />
+                  <TrackCard track={track} addToQueue={addToQueue} onClick={() => { if (canControl) { loadTrack(track, -1); onClose?.(); } }} />
                 </div>
               ))}
             </div>

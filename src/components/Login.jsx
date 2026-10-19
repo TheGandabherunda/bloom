@@ -9,7 +9,7 @@ const Login = ({ onComplete }) => {
   const [hasExtension, setHasExtension] = useState(false);
 
   useEffect(() => {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (window.nostr) {
         setHasExtension(true);
       }
@@ -20,6 +20,8 @@ const Login = ({ onComplete }) => {
       setIsOptimizing(false);
     };
     optimize();
+
+    return () => clearTimeout(timer);
   }, []);
 
   const publishProfile = async (displayName, pk, sk) => {

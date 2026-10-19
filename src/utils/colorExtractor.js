@@ -7,23 +7,47 @@ const pending = new Map();
 
 const getWorker = () => {
   if (!worker && typeof window !== 'undefined') {
-    worker = new Worker(new URL('../workers/colorWorker.js', import.meta.url), { type: 'module' });
-    worker.onmessage = (e) => {
-      const { id, result, error, success } = e.data;
-      if (pending.has(id)) {
-        const { resolve, reject } = pending.get(id);
-        pending.delete(id);
-        if (success) resolve(result);
-        else reject(error);
-      }
-    };
+    try {
+      worker = new Worker(new URL('../workers/colorWorker.js', import.meta.url), { type: 'module' });
+      worker.onmessage = (e) => {
+        const { id, result, error, success } = e.data;
+        if (pending.has(id)) {
+          const { resolve, reject } = pending.get(id);
+          pending.delete(id);
+          if (success) resolve(result);
+          else reject(error);
+        }
+      };
+      worker.onerror = (err) => {
+        console.warn('[colorWorker] Worker error occurred:', err);
+        for (const [id, { reject }] of pending.entries()) {
+          pending.delete(id);
+          try { reject(err); } catch (e) {}
+        }
+      };
+    } catch (e) {
+      console.warn('[colorWorker] Failed to initialize worker:', e);
+      worker = null;
+    }
   }
   return worker;
 };
 
 export const extractDominantColors = (imageUrl) => {
+  const fallback = ['#808080', '#808080', '#808080', '#808080'];
+  fallback.rawRgbStrings = ['128 128 128', '128 128 128', '128 128 128', '128 128 128'];
+
+  if (!imageUrl || typeof imageUrl !== 'string') {
+    return Promise.resolve(fallback);
+  }
+
   if (dominantColorsCache.has(imageUrl)) {
     return Promise.resolve(dominantColorsCache.get(imageUrl));
+  }
+
+  const w = getWorker();
+  if (!w) {
+    return Promise.resolve(fallback);
   }
 
   return new Promise((resolve) => {
@@ -45,19 +69,33 @@ export const extractDominantColors = (imageUrl) => {
         resolve(hexPalettes);
       },
       reject: () => {
-        const fallback = ['#808080', '#808080', '#808080', '#808080'];
-        fallback.rawRgbStrings = ['128 128 128', '128 128 128', '128 128 128', '128 128 128'];
         resolve(fallback);
       }
     });
     
-    getWorker()?.postMessage({ id, url: imageUrl, type: 'dominant' });
+    try {
+      w.postMessage({ id, url: imageUrl, type: 'dominant' });
+    } catch (e) {
+      pending.delete(id);
+      resolve(fallback);
+    }
   });
 };
 
 export const extractPrimaryColor = (imageUrl) => {
+  const fallback = 'rgb(255, 255, 255)';
+
+  if (!imageUrl || typeof imageUrl !== 'string') {
+    return Promise.resolve(fallback);
+  }
+
   if (primaryColorCache.has(imageUrl)) {
     return Promise.resolve(primaryColorCache.get(imageUrl));
+  }
+
+  const w = getWorker();
+  if (!w) {
+    return Promise.resolve(fallback);
   }
 
   return new Promise((resolve) => {
@@ -71,9 +109,14 @@ export const extractPrimaryColor = (imageUrl) => {
         primaryColorCache.set(imageUrl, res);
         resolve(res);
       },
-      reject: () => resolve('rgb(255, 255, 255)')
+      reject: () => resolve(fallback)
     });
     
-    getWorker()?.postMessage({ id, url: imageUrl, type: 'primary' });
+    try {
+      w.postMessage({ id, url: imageUrl, type: 'primary' });
+    } catch (e) {
+      pending.delete(id);
+      resolve(fallback);
+    }
   });
 };

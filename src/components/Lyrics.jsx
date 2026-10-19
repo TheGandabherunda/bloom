@@ -1,8 +1,10 @@
 /* eslint-disable react-hooks/exhaustive-deps, react/display-name */  
 import React, { useState, useEffect, useRef } from 'react';
 import { getLyrics } from '../services/musicApi';
+import { useOrbit } from '../context/OrbitContext';
 
 const Lyrics = React.memo(({ currentTrack, playerRef }) => {
+  const { stateDb, peerId, peerRoles, isHost } = useOrbit();
   const [lyricsData, setLyricsData] = useState([]);
   const [isSynced, setIsSynced] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -62,6 +64,26 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
     return withBreaks;
   };
 
+  const applyLyrics = (lyricsText, synced) => {
+    if (!lyricsText) {
+      setLyricsData([]);
+      setIsSynced(false);
+      setError(true);
+      return;
+    }
+    if (synced) {
+      const parsed = parseLrc(lyricsText);
+      setLyricsData(parsed);
+      setIsSynced(true);
+      setError(false);
+    } else {
+      const lines = lyricsText.split('\n').map(t => ({ time: -1, text: t.trim() })).filter(l => l.text);
+      setLyricsData(lines);
+      setIsSynced(false);
+      setError(false);
+    }
+  };
+
   useEffect(() => {
     let isMounted = true;
 
@@ -73,23 +95,52 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
       setLyricsData([]);
       setActiveIndex(-1);
       activeIndexRef.current = -1;
-      
-      try {
-        const data = await getLyrics(currentTrack.title, currentTrack.author, currentTrack.duration);
-        
-        if (isMounted && data && data.lyrics) {
-          if (data.isSynced) {
-            const parsed = parseLrc(data.lyrics);
-            setLyricsData(parsed);
-            setIsSynced(true);
-          } else {
-            // Plain text lyrics
-            const lines = data.lyrics.split('\n').map(text => ({ time: -1, text: text.trim() })).filter(l => l.text);
-            setLyricsData(lines);
-            setIsSynced(false);
+
+      // 1. Check if stateDb has synchronized lyrics for this track
+      if (stateDb) {
+        try {
+          const synced = await stateDb.get('currentLyrics');
+          if (isMounted && synced && synced.trackId === currentTrack.id) {
+            if (synced.lyrics) {
+              applyLyrics(synced.lyrics, synced.isSynced);
+            } else {
+              setError(true);
+            }
+            setLoading(false);
+            return;
           }
-        } else if (isMounted) {
+        } catch (e) {
+          // Fall through to API fetch
+        }
+      }
+      
+      // 2. Fetch lyrics via API if not in stateDb
+      try {
+        const data = await getLyrics(currentTrack.title, currentTrack.author, currentTrack.duration, currentTrack.id);
+        
+        if (!isMounted) return;
+
+        if (data && data.lyrics) {
+          applyLyrics(data.lyrics, data.isSynced);
+          // If authorized, persist to room stateDb so all other peers receive identical lyrics
+          const canSync = isHost || peerRoles?.[peerId] === 'owner' || peerRoles?.[peerId] === 'admin';
+          if (canSync && stateDb) {
+            stateDb.put('currentLyrics', {
+              trackId: currentTrack.id,
+              lyrics: data.lyrics,
+              isSynced: !!data.isSynced
+            }).catch(e => console.warn(e));
+          }
+        } else {
           setError(true);
+          const canSync = isHost || peerRoles?.[peerId] === 'owner' || peerRoles?.[peerId] === 'admin';
+          if (canSync && stateDb) {
+            stateDb.put('currentLyrics', {
+              trackId: currentTrack.id,
+              lyrics: null,
+              isSynced: false
+            }).catch(e => console.warn(e));
+          }
         }
       } catch (err) {
         console.error(err);
@@ -103,6 +154,27 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
 
     return () => {
       isMounted = false;
+    };
+  }, [currentTrack?.id, stateDb, isHost, peerId, peerRoles]);
+
+  // Listen for real-time room lyrics updates (e.g. broadcast from Host)
+  useEffect(() => {
+    const handleStateUpdate = (e) => {
+      const detail = e.detail || e.payload;
+      if (detail?.key === 'currentLyrics' && detail?.value?.trackId === currentTrack?.id) {
+        const synced = detail.value;
+        if (synced && synced.lyrics) {
+          applyLyrics(synced.lyrics, synced.isSynced);
+        } else {
+          setError(true);
+        }
+        setLoading(false);
+      }
+    };
+
+    window.addEventListener('orbit:state:update', handleStateUpdate);
+    return () => {
+      window.removeEventListener('orbit:state:update', handleStateUpdate);
     };
   }, [currentTrack?.id]);
 

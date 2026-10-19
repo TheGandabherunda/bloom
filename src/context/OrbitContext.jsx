@@ -1,7 +1,6 @@
 /* eslint-disable no-empty, no-unused-vars */  
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { pool, signEvent, hexToBytes, DEFAULT_RELAYS } from '../services/nostr';
-import { finalizeEvent } from 'nostr-tools';
 import { getSavedDeletedRecs, saveDeletedRec } from '../utils/chatStorage';
 
 const OrbitContext = createContext(null);
@@ -21,6 +20,18 @@ class MiniEmitter {
     this.listeners[event].forEach(cb => cb(data));
   }
 }
+
+const isMessageDuplicate = (m, msg) => {
+  if (!m || !msg) return false;
+  if (m.id && msg.id && m.id === msg.id) return true;
+  if (m.timestamp === msg.timestamp && m.sender === msg.sender) {
+    if (m.text && msg.text && m.text === msg.text) return true;
+    if (m.image && msg.image && m.image === msg.image) return true;
+    if (m.track?.id && msg.track?.id && m.track.id === msg.track.id) return true;
+    if (!m.text && !msg.text && !m.image && !msg.image && m.type === msg.type) return true;
+  }
+  return false;
+};
 
 export const OrbitProvider = ({ children }) => {
   const [status, setStatus] = useState('disconnected');
@@ -102,9 +113,7 @@ export const OrbitProvider = ({ children }) => {
         content: JSON.stringify({ roomId: roomRef.current, activePeerIds: [], hostPk: peerId })
       };
       try {
-        const signedBeacon = finalizeEvent(beaconEvent, skRef.current);
-        const pubResults = pool.publish(DEFAULT_RELAYS, signedBeacon);
-        await Promise.allSettled(pubResults);
+        await publishSigned(beaconEvent);
         
         // Broadcast room_ended to connected peers so they are kicked
         const endStateEvent = {
@@ -113,8 +122,7 @@ export const OrbitProvider = ({ children }) => {
           tags: [['d', roomRef.current]],
           content: JSON.stringify({ room_ended: true })
         };
-        const signedEndState = finalizeEvent(endStateEvent, skRef.current);
-        await Promise.allSettled(pool.publish(DEFAULT_RELAYS, signedEndState));
+        await publishSigned(endStateEvent);
         
         console.log(`[Nostr] Room marked as ended on relays.`);
       } catch (err) {
@@ -157,6 +165,9 @@ export const OrbitProvider = ({ children }) => {
     setPeers([]);
     setPeerNames({});
     setPeerRoles({});
+    peerRolesRef.current = {};
+    peerNamesRef.current = {};
+    deletedRecsRef.current = new Set();
     isHostRef.current = false;
     setIsHost(false);
     hostIdRef.current = null;
@@ -166,7 +177,12 @@ export const OrbitProvider = ({ children }) => {
   }, [peerId]);
 
   const initP2P = useCallback(async (roomId, displayName, isHost = false, hostId = null, nostrPk = null, nostrSk = null, isPublic = false, relays = [], roomName = null) => {
-    if (statusRef.current === 'connected' || statusRef.current === 'initializing') return;
+    if (roomRef.current === roomId && (statusRef.current === 'connected' || statusRef.current === 'initializing')) return;
+    
+    // If switching to a different room, clean up previous room session first
+    if (roomRef.current && roomRef.current !== roomId) {
+      await stopP2P();
+    }
     
     try {
       setStatusWrapped('initializing');
@@ -201,24 +217,27 @@ export const OrbitProvider = ({ children }) => {
             
             // Check for names/roles/banned directly
             if (key === 'banned') {
-              const bannedPk = value;
-              delete stateProxy.store[`peer_name_${bannedPk}`];
-              delete stateProxy.store[`peer_role_${bannedPk}`];
-              setPeers(prev => prev.filter(p => p !== bannedPk));
+              const bannedList = Array.isArray(value) ? value : (value ? [value] : []);
+              bannedList.forEach(bannedPk => {
+                delete stateProxy.store[`peer_name_${bannedPk}`];
+                delete stateProxy.store[`peer_role_${bannedPk}`];
+              });
+              setPeers(prev => prev.filter(p => !bannedList.includes(p)));
               setPeerNames(prev => {
                 const next = { ...prev };
-                delete next[bannedPk];
+                bannedList.forEach(bannedPk => delete next[bannedPk]);
                 return next;
               });
               setPeerRoles(prev => {
                 const next = { ...prev };
-                delete next[bannedPk];
+                bannedList.forEach(bannedPk => delete next[bannedPk]);
                 return next;
               });
             } else if (key.startsWith('peer_name_')) {
               const pubkey = key.replace('peer_name_', '');
               if (!value) {
                 delete stateProxy.store[key];
+                delete peerNamesRef.current[pubkey];
                 setPeers(prev => prev.filter(p => p !== pubkey));
                 setPeerNames(prev => {
                   const next = { ...prev };
@@ -226,6 +245,7 @@ export const OrbitProvider = ({ children }) => {
                   return next;
                 });
               } else {
+                peerNamesRef.current[pubkey] = value;
                 setPeerNames(prev => ({...prev, [pubkey]: value}));
                 setPeers(prev => [...new Set([...prev, pubkey])]);
               }
@@ -233,12 +253,14 @@ export const OrbitProvider = ({ children }) => {
               const pubkey = key.replace('peer_role_', '');
               if (!value) {
                 delete stateProxy.store[key];
+                delete peerRolesRef.current[pubkey];
                 setPeerRoles(prev => {
                   const next = { ...prev };
                   delete next[pubkey];
                   return next;
                 });
               } else {
+                peerRolesRef.current[pubkey] = value;
                 setPeerRoles(prev => ({...prev, [pubkey]: value}));
               }
             }
@@ -249,11 +271,12 @@ export const OrbitProvider = ({ children }) => {
               const currentDirty = Array.from(stateProxy.dirtyKeys);
               stateProxy.dirtyKeys.clear();
               
-              const needsMain = currentDirty.some(k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime');
+              const needsMain = currentDirty.some(k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime' && k !== 'currentLyrics');
               const needsQueue = currentDirty.includes('queue');
               const needsOriginalQueue = currentDirty.includes('originalQueue');
               const needsChat = currentDirty.includes('chat_history');
               const needsTime = currentDirty.includes('currentTime');
+              const needsLyrics = currentDirty.includes('currentLyrics');
               
               const publishBundle = async (suffix, keysFilter) => {
                  const data = {};
@@ -273,11 +296,12 @@ export const OrbitProvider = ({ children }) => {
                  });
               };
 
-              if (needsMain) await publishBundle('', k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime');
+              if (needsMain) await publishBundle('', k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime' && k !== 'currentLyrics');
               if (needsQueue) await publishBundle('-queue', k => k === 'queue');
               if (needsOriginalQueue) await publishBundle('-originalQueue', k => k === 'originalQueue');
               if (needsChat) await publishBundle('-chat', k => k === 'chat_history');
               if (needsTime) await publishBundle('-time', k => k === 'currentTime');
+              if (needsLyrics) await publishBundle('-lyrics', k => k === 'currentLyrics');
             }, 500);
 
             // Debounce beacon publish if public
@@ -285,28 +309,28 @@ export const OrbitProvider = ({ children }) => {
                if (beaconPublishTimeoutRef.current) clearTimeout(beaconPublishTimeoutRef.current);
                beaconPublishTimeoutRef.current = setTimeout(() => {
                   const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
+                  const dVal = roomId.startsWith('bloom-') ? roomId : `bloom-${roomId}`;
+                  const hostPkVal = hostIdRef.current || nostrPk;
                   const beaconEvent = {
                     kind: 30311,
                     created_at: Math.floor(Date.now() / 1000),
                     tags: [
-                      ['d', `bloom-${roomId}`],
+                      ['d', dVal],
                       ['title', `Bloom Room: ${activeRoomName}`],
                       ['status', 'live'],
                       ['t', 'music'],
-                      ['p', hostIdRef.current, 'host']
+                      ...(hostPkVal ? [['p', hostPkVal, 'host']] : [])
                     ],
                     content: JSON.stringify({ 
                       roomId, 
                       roomName: activeRoomName,
-                      hostName: peerNamesRef.current[hostIdRef.current] || displayName, 
+                      hostName: (hostPkVal ? peerNamesRef.current[hostPkVal] : null) || displayName, 
                       currentTrack: stateProxy.store['currentTrack'],
                       activePeers: Object.keys(peerNamesRef.current).length,
-                      hostPk: hostIdRef.current
+                      hostPk: hostPkVal
                     })
                   };
-                 const signedBeacon = finalizeEvent(beaconEvent, skRef.current);
-                 const pubResults = pool.publish(DEFAULT_RELAYS, signedBeacon);
-                 if (Array.isArray(pubResults)) Promise.allSettled(pubResults).then(()=>{});
+                  publishSigned(beaconEvent);
                }, 1000);
             }
           } else {
@@ -369,10 +393,7 @@ export const OrbitProvider = ({ children }) => {
             );
             chatProxy.events.emit('update', { payload: { value: msg } });
           } else {
-            const isDuplicate = chatProxy.arr.some(m => 
-              (m.id && msg.id && m.id === msg.id) ||
-              (m.timestamp === msg.timestamp && m.sender === msg.sender && (m.text === msg.text || m.image === msg.image))
-            );
+            const isDuplicate = chatProxy.arr.some(m => isMessageDuplicate(m, msg));
             if (!isDuplicate) {
               chatProxy.arr.push(msg);
               if (chatProxy.arr.length > 200) chatProxy.arr.shift();
@@ -402,7 +423,7 @@ export const OrbitProvider = ({ children }) => {
                 stateProxy.put('chat_history', [...currentHistory]);
               }
             } else {
-              if (!currentHistory.some(m => (m.id && msg.id && m.id === msg.id) || (m.timestamp === msg.timestamp && m.sender === msg.sender))) {
+              if (!currentHistory.some(m => isMessageDuplicate(m, msg))) {
                 const updatedHistory = [...currentHistory, msg].slice(-100);
                 stateProxy.put('chat_history', updatedHistory);
               }
@@ -434,7 +455,7 @@ export const OrbitProvider = ({ children }) => {
       const hostPubKey = isHost ? nostrPk : hostIdRef.current;
       const stateFilter = {
         kinds: [30000],
-        '#d': [roomId, `${roomId}-queue`, `${roomId}-originalQueue`, `${roomId}-chat`, `${roomId}-time`]
+        '#d': [roomId, `${roomId}-queue`, `${roomId}-originalQueue`, `${roomId}-chat`, `${roomId}-time`, `${roomId}-lyrics`]
       };
       if (hostPubKey) {
         stateFilter.authors = [hostPubKey];
@@ -457,7 +478,7 @@ export const OrbitProvider = ({ children }) => {
           if (event.kind === 30000) {
             const dTag = event.tags.find(t => t[0] === 'd')?.[1];
             
-            if (dTag === roomId || dTag === `${roomId}-queue` || dTag === `${roomId}-originalQueue` || dTag === `${roomId}-chat` || dTag === `${roomId}-time`) {
+            if (dTag === roomId || dTag === `${roomId}-queue` || dTag === `${roomId}-originalQueue` || dTag === `${roomId}-chat` || dTag === `${roomId}-time` || dTag === `${roomId}-lyrics`) {
               // Host skips its own echoed events AFTER initial recovery is done.
               // During 'initializing', the host needs to process stored events from the relay to recover state.
               if (isHostRef.current && event.pubkey === nostrPk && statusRef.current === 'connected') {
@@ -475,7 +496,8 @@ export const OrbitProvider = ({ children }) => {
                 const newPeerNames = {};
                 const newPeerRoles = {};
                 const peerList = [];
-                const bannedPk = data['banned'];
+                const rawBanned = data['banned'] || stateProxy.store['banned'];
+                const bannedList = Array.isArray(rawBanned) ? rawBanned : (rawBanned ? [rawBanned] : []);
 
                 // Handle deletions from main bundle: if a peer_name_ is in our store but missing in the main bundle, delete it
                 const isMainBundle = dTag === roomId;
@@ -499,13 +521,13 @@ export const OrbitProvider = ({ children }) => {
                   // Always accumulate peer information
                   if (key.startsWith('peer_name_') && data[key]) {
                     const pk = key.replace('peer_name_', '');
-                    if (pk !== bannedPk) {
+                    if (!bannedList.includes(pk)) {
                       newPeerNames[pk] = data[key];
                       peerList.push(pk);
                     }
                   } else if (key.startsWith('peer_role_') && data[key]) {
                     const pk = key.replace('peer_role_', '');
-                    if (pk !== bannedPk) {
+                    if (!bannedList.includes(pk)) {
                       newPeerRoles[pk] = data[key];
                       peerList.push(pk);
                     }
@@ -515,10 +537,7 @@ export const OrbitProvider = ({ children }) => {
                       if (!msg) return;
                       if (msg.type === 'recommendation_vote' || msg.type === 'recommendation_status' || msg.type === 'recommendation_delete') return;
                       if (msg.type === 'recommendation' && (!msg.id || deletedSet.has(msg.id))) return;
-                      const isDup = chatProxy.arr.some(m => 
-                        (m.id && msg.id && m.id === msg.id) ||
-                        (m.timestamp === msg.timestamp && m.sender === msg.sender && (m.text === msg.text || m.image === msg.image))
-                      );
+                      const isDup = chatProxy.arr.some(m => isMessageDuplicate(m, msg));
                       if (!isDup) {
                         chatProxy.arr.push(msg);
                         if (chatProxy.arr.length > 200) chatProxy.arr.shift();
@@ -534,7 +553,8 @@ export const OrbitProvider = ({ children }) => {
                   stateProxy.events.emit('update', { payload: { key, value } });
                   window.dispatchEvent(new CustomEvent('orbit:state:update', { detail: { key, value }, payload: { key, value } }));
 
-                  if (key === 'banned' && value === nostrPk) {
+                  const isBanned = (key === 'banned' && (value === nostrPk || (Array.isArray(value) && value.includes(nostrPk))));
+                  if (isBanned) {
                     window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
                     window.location.href = window.location.pathname;
                   } else if (key === 'room_ended' && value === true) {
@@ -543,20 +563,22 @@ export const OrbitProvider = ({ children }) => {
                   }
                 });
 
-                if (bannedPk) {
-                  delete stateProxy.store[`peer_name_${bannedPk}`];
-                  delete stateProxy.store[`peer_role_${bannedPk}`];
-                  delete newPeerNames[bannedPk];
-                  delete newPeerRoles[bannedPk];
-                  setPeers(prev => prev.filter(p => p !== bannedPk));
+                if (bannedList.length > 0) {
+                  bannedList.forEach(bpk => {
+                    delete stateProxy.store[`peer_name_${bpk}`];
+                    delete stateProxy.store[`peer_role_${bpk}`];
+                    delete newPeerNames[bpk];
+                    delete newPeerRoles[bpk];
+                  });
+                  setPeers(prev => prev.filter(p => !bannedList.includes(p)));
                   setPeerNames(prev => {
                     const copy = { ...prev };
-                    delete copy[bannedPk];
+                    bannedList.forEach(bpk => delete copy[bpk]);
                     return copy;
                   });
                   setPeerRoles(prev => {
                     const copy = { ...prev };
-                    delete copy[bannedPk];
+                    bannedList.forEach(bpk => delete copy[bpk]);
                     return copy;
                   });
                 } else {
@@ -633,12 +655,15 @@ export const OrbitProvider = ({ children }) => {
                   stateProxy.put(`peer_name_${event.pubkey}`, peerName);
                 }
 
-                // Force full state sync so the new peer gets the queue, current track, and time
+                // Force full state sync so the new peer gets the queue, current track, time, and lyrics
                 stateProxy.dirtyKeys.add('queue');
                 stateProxy.dirtyKeys.add('originalQueue');
                 stateProxy.dirtyKeys.add('chat_history');
                 stateProxy.dirtyKeys.add('currentTime');
                 stateProxy.dirtyKeys.add('currentTrack');
+                if (stateProxy.store['currentLyrics']) {
+                  stateProxy.dirtyKeys.add('currentLyrics');
+                }
                 
                 // Trigger the debounce explicitly in case put() wasn't called (if role/name was same)
                 stateProxy.put('force_sync_trigger', Date.now());
@@ -763,10 +788,7 @@ export const OrbitProvider = ({ children }) => {
                 return;
               }
 
-              const isDuplicate = chatProxy.arr.some(m => 
-                (m.id && msg.id && m.id === msg.id) ||
-                (m.timestamp === msg.timestamp && m.sender === msg.sender && (m.text === msg.text || m.image === msg.image))
-              );
+              const isDuplicate = chatProxy.arr.some(m => isMessageDuplicate(m, msg));
               if (!isDuplicate) {
                 chatProxy.arr.push(msg);
                 if (chatProxy.arr.length > 200) chatProxy.arr.shift();
@@ -774,7 +796,7 @@ export const OrbitProvider = ({ children }) => {
               }
               if (isHostRef.current) {
                 const currentHistory = stateProxy.store['chat_history'] || [];
-                if (!currentHistory.some(m => (m.id && msg.id && m.id === msg.id) || (m.timestamp === msg.timestamp && m.sender === msg.sender))) {
+                if (!currentHistory.some(m => isMessageDuplicate(m, msg))) {
                   const updatedHistory = [...currentHistory, msg].slice(-100);
                   stateProxy.put('chat_history', updatedHistory);
                 }
@@ -815,11 +837,12 @@ export const OrbitProvider = ({ children }) => {
           if (isPublicRef.current) {
              const activePeerIds = Object.keys(peerNamesRef.current);
              const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
+              const dVal = roomId.startsWith('bloom-') ? roomId : `bloom-${roomId}`;
               const beaconEvent = {
                 kind: 30311,
                 created_at: Math.floor(Date.now() / 1000),
                 tags: [
-                  ['d', `bloom-${roomId}`],
+                  ['d', dVal],
                   ['title', `Bloom Room: ${activeRoomName}`],
                   ['status', 'live'],
                   ['t', 'music'],
@@ -834,10 +857,8 @@ export const OrbitProvider = ({ children }) => {
                   hostPk: nostrPk 
                 })
               };
-             const signedBeacon = finalizeEvent(beaconEvent, nostrSk);
-             const pubResults = pool.publish(DEFAULT_RELAYS, signedBeacon);
-             console.log(`[Nostr] Heartbeat beacon (NIP-53) published to pool.`);
-             if (Array.isArray(pubResults)) Promise.allSettled(pubResults).then(()=>{});
+              publishSigned(beaconEvent);
+              console.log(`[Nostr] Heartbeat beacon (NIP-53) published to pool.`);
           }
         }, 30000);
 
@@ -886,7 +907,7 @@ export const OrbitProvider = ({ children }) => {
       console.error('Nostr Init Error:', err);
       setStatusWrapped('failed');
     }
-  }, []);
+  }, [stopP2P]);
 
   const getConnectedRelays = useCallback(() => relaysRef.current, []);
 

@@ -137,8 +137,8 @@ export const searchTracks = async (query) => {
     if (!data.data || !data.data.results || data.data.results.length === 0) return [];
     
     return data.data.results.map(song => {
-      const thumbnail = song.image.find(img => img.quality === '500x500')?.url || song.image[song.image.length - 1]?.url;
-      const downloadUrl = song.downloadUrl?.find(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl.length - 1]?.url;
+      const thumbnail = song.image?.find(img => img.quality === '500x500')?.url || song.image?.[song.image?.length - 1]?.url || '/assets/Bloom.svg';
+      const downloadUrl = song.downloadUrl?.find(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl?.length - 1]?.url || '';
       const author = song.artists?.primary?.map(a => a.name).join(', ') || 'Unknown Artist';
       
       const title = decodeHtml(song.name);
@@ -171,11 +171,11 @@ export const getRecommendations = async (track) => {
     if (!data.data || data.data.length === 0) return [];
     
     const results = data.data.map(song => {
-      const thumbnail = song.image.find(img => img.quality === '500x500')?.url || song.image[song.image.length - 1]?.url;
-      const downloadUrl = song.downloadUrl?.find(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl.length - 1]?.url;
-      const author = song.artists?.primary?.map(a => a.name).join(', ') || 'Unknown Artist';
+      const thumbnail = song.image?.find?.(img => img.quality === '500x500')?.url || song.image?.[song.image?.length - 1]?.url || song.image?.[0]?.url || song.image || '/assets/Bloom.svg';
+      const downloadUrl = song.downloadUrl?.find?.(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl?.length - 1]?.url || song.downloadUrl?.[0]?.url || (typeof song.downloadUrl === 'string' ? song.downloadUrl : '');
+      const author = song.artists?.primary?.map?.(a => a.name)?.join(', ') || song.primaryArtists || 'Unknown Artist';
       
-      const title = decodeHtml(song.name);
+      const title = decodeHtml(song.name || song.title || '');
 
       return {
         id: song.id,
@@ -206,7 +206,7 @@ export const resolveTrackStream = async (trackId) => {
     const data = await fetchWithSaavnFallback(`/api/songs/${trackId}`);
     if (data && data.data && data.data[0]) {
       const song = data.data[0];
-      return song.downloadUrl?.find(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl.length - 1]?.url;
+      return song.downloadUrl?.find(d => d.quality === '320kbps')?.url || song.downloadUrl?.[song.downloadUrl?.length - 1]?.url || null;
     }
   } catch (e) {
     console.error(`Failed to resolve fresh stream URL for track ${trackId}:`, e);
@@ -235,9 +235,9 @@ export const getTrendingByLocation = async () => {
         id: song.id,
         title: decodeHtml(song.name || song.title || ''),
         author: decodeHtml(rawAuthor),
-        thumbnail: song.image?.[song.image?.length - 1]?.url || song.image?.[0]?.url || '/placeholder.png',
-        duration: song.duration,
-        downloadUrl: song.downloadUrl?.[song.downloadUrl.length - 1]?.url || '',
+        thumbnail: song.image?.[song.image?.length - 1]?.url || song.image?.[0]?.url || '/assets/Bloom.svg',
+        duration: parseInt(song.duration || 0),
+        downloadUrl: song.downloadUrl?.[song.downloadUrl?.length - 1]?.url || '',
         language: forceLanguage || song.language || 'unknown'
       };
     };
@@ -415,60 +415,153 @@ export const importPlaylist = async (url) => {
   }
 };
 
-export const getLyrics = async (track, artist, duration) => {
+// Cache resolved lyrics in memory to prevent redundant fetches and rate limits
+const lyricsCache = new Map();
+const setLyricsCache = (key, value) => {
+  if (lyricsCache.size >= 100) {
+    const firstKey = lyricsCache.keys().next().value;
+    lyricsCache.delete(firstKey);
+  }
+  lyricsCache.set(key, value);
+};
+
+export const getLyrics = async (track, artist, duration, trackId = null) => {
   try {
     if (!track) return null;
 
-    // Clean noise like (From "Movie Title"), [OST], quotes, etc. for accurate lyric matching
+    // Check memory cache first
+    const cacheKey = trackId || `${track}__${artist}`;
+    if (lyricsCache.has(cacheKey)) {
+      return lyricsCache.get(cacheKey);
+    }
+
+    // Normalize duration in seconds
+    const durSec = duration > 10000 ? Math.round(duration / 1000) : Math.round(duration || 0);
+
+    // Clean track title:
+    // 1. Remove bracketed noise: (From "Movie"), (feat. Daft Punk), [OST], (Remastered 2021), etc.
+    // 2. Remove dash noise: - From Movie, - Official Video, - Lyric Video, etc.
+    // 3. Remove quotes
     const cleanTrack = track
-      .replace(/\s*[([](.*?)[)\]]/g, '')
+      .replace(/\s*[([](?:from|feat\.?|ft\.?|with|ost|official|video|audio|lyric|remastered|version|bonus|deluxe|soundtrack).*?[)\]]/gi, '')
+      .replace(/\s*-\s*(?:from|feat\.?|ft\.?|with|ost|official|video|audio|lyric|remastered|version|bonus|deluxe|soundtrack).*?$/gi, '')
       .replace(/["']/g, '')
       .trim() || track;
 
-    const primaryArtist = artist ? artist.split(',')[0].trim() : '';
+    // Extract individual artists
+    const artists = (artist || '')
+      .split(/[,&/;]|\bfeat\.?\b|\bft\.?\b/i)
+      .map(a => a.trim())
+      .filter(Boolean);
 
-    const searchLrc = async (trackName, artistName) => {
+    const primaryArtist = artists[0] || '';
+    const secondaryArtist = artists[1] || '';
+
+    // 1. First attempt exact LRCLIB /api/get with primary artist and duration
+    if (durSec > 0 && primaryArtist) {
       try {
-        const params = new URLSearchParams({ track_name: trackName });
-        if (artistName) params.append('artist_name', artistName);
-
-        const res = await fetch(`https://lrclib.net/api/search?${params.toString()}`);
-        if (!res.ok) return null;
-
-        const data = await res.json();
-        if (!Array.isArray(data) || data.length === 0) return null;
-
-        let bestMatch = data[0];
-        if (duration) {
-          const matchingDuration = data.find(item => item.duration && Math.abs(item.duration - duration) <= 6);
-          if (matchingDuration) bestMatch = matchingDuration;
+        const params = new URLSearchParams({
+          track_name: cleanTrack,
+          artist_name: primaryArtist,
+          duration: durSec
+        });
+        const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`);
+        if (res.ok) {
+          const d = await res.json();
+          if (d.syncedLyrics || d.plainLyrics) {
+            const result = { lyrics: d.syncedLyrics || d.plainLyrics, isSynced: !!d.syncedLyrics, id: d.id };
+            setLyricsCache(cacheKey, result);
+            return result;
+          }
         }
-
-        if (bestMatch.syncedLyrics) {
-          return { lyrics: bestMatch.syncedLyrics, isSynced: true };
-        } else if (bestMatch.plainLyrics) {
-          return { lyrics: bestMatch.plainLyrics, isSynced: false };
-        }
-        return null;
-      } catch (e) {
-        return null;
-      }
-    };
-
-    // 1. Try with cleaned track name and artist
-    let result = await searchLrc(cleanTrack, primaryArtist);
-    if (result) return result;
-
-    // 2. If cleaned name was different from original, try original track name
-    if (cleanTrack !== track) {
-      result = await searchLrc(track, primaryArtist);
-      if (result) return result;
+      } catch (e) {}
     }
 
-    // 3. Fallback: try cleaned track name alone without artist
-    if (primaryArtist) {
-      result = await searchLrc(cleanTrack, '');
-      if (result) return result;
+    // 2. If multi-artist, attempt exact /api/get with secondary artist
+    if (durSec > 0 && secondaryArtist) {
+      try {
+        const params = new URLSearchParams({
+          track_name: cleanTrack,
+          artist_name: secondaryArtist,
+          duration: durSec
+        });
+        const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`);
+        if (res.ok) {
+          const d = await res.json();
+          if (d.syncedLyrics || d.plainLyrics) {
+            const result = { lyrics: d.syncedLyrics || d.plainLyrics, isSynced: !!d.syncedLyrics, id: d.id };
+            setLyricsCache(cacheKey, result);
+            return result;
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 3. Fallback search with scoring algorithm
+    const searchAttempts = [
+      { track_name: cleanTrack, ...(primaryArtist ? { artist_name: primaryArtist } : {}) },
+      ...(secondaryArtist ? [{ track_name: cleanTrack, artist_name: secondaryArtist }] : []),
+      { q: `${cleanTrack} ${primaryArtist}`.trim() },
+      { track_name: cleanTrack }
+    ];
+
+    for (const params of searchAttempts) {
+      try {
+        const qStr = new URLSearchParams(params).toString();
+        const res = await fetch(`https://lrclib.net/api/search?${qStr}`);
+        if (!res.ok) continue;
+
+        const list = await res.json();
+        if (!Array.isArray(list) || list.length === 0) continue;
+
+        let best = null;
+        let bestScore = -1;
+
+        for (const item of list) {
+          const hasSynced = !!item.syncedLyrics;
+          const hasPlain = !!item.plainLyrics;
+          if (!hasSynced && !hasPlain) continue;
+
+          let score = 0;
+          if (hasSynced) score += 100;
+          if (durSec > 0 && item.duration) {
+            const diff = Math.abs(item.duration - durSec);
+            if (diff <= 2) score += 50;
+            else if (diff <= 5) score += 30;
+            else if (diff <= 10) score += 10;
+          }
+
+          if (score > bestScore) {
+            bestScore = score;
+            best = item;
+          }
+        }
+
+        if (best) {
+          const result = { lyrics: best.syncedLyrics || best.plainLyrics, isSynced: !!best.syncedLyrics, id: best.id };
+          setLyricsCache(cacheKey, result);
+          return result;
+        }
+      } catch (e) {}
+    }
+
+    // 4. If clean title was different, try original track title as final fallback
+    if (cleanTrack !== track) {
+      try {
+        const qStr = new URLSearchParams({ track_name: track }).toString();
+        const res = await fetch(`https://lrclib.net/api/search?${qStr}`);
+        if (res.ok) {
+          const list = await res.json();
+          if (Array.isArray(list) && list.length > 0) {
+            const best = list.find(m => m.syncedLyrics) || list[0];
+            if (best && (best.syncedLyrics || best.plainLyrics)) {
+              const result = { lyrics: best.syncedLyrics || best.plainLyrics, isSynced: !!best.syncedLyrics, id: best.id };
+              setLyricsCache(cacheKey, result);
+              return result;
+            }
+          }
+        }
+      } catch (e) {}
     }
 
     return null;

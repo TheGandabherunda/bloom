@@ -138,7 +138,7 @@ const QueueItem = React.memo(({
       {/* Control Action Buttons */}
       <div className="flex items-center gap-1.5 shrink-0">
         <div className="text-[10px] font-mono text-white/30 tabular-nums mr-0.5">
-          {formatTime(track.duration / 1000)}
+          {formatTime(track.duration > 10000 ? Math.round(track.duration / 1000) : (track.duration || 0))}
         </div>
 
         {/* ALWAYS-VISIBLE UP & DOWN ARROWS for Queue Reordering */}
@@ -211,11 +211,9 @@ const QueueItem = React.memo(({
 const Queue = () => {
   const { 
     queue, currentIndex, loadTrack, isPlaying, isLoading, 
-    removeFromQueue, clearQueue, reorderQueue, moveQueueItem, playerRef, addMultipleToQueue 
+    removeFromQueue, clearQueue, reorderQueue, moveQueueItem, playerRef, addMultipleToQueue, canControl 
   } = usePlayback();
-  const { peerId, peerRoles, peerNames, chatDb, isHost } = useOrbit();
-  const role = peerRoles[peerId] || 'peer';
-  const canControl = Boolean(isHost || role === 'owner' || role === 'admin');
+  const { peerNames, chatDb, peerId } = useOrbit();
   const [draggedIdx, setDraggedIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
   const [importUrl, setImportUrl] = useState('');
@@ -431,7 +429,7 @@ const Queue = () => {
 
       if (importedTracks.length > 0) {
         addMultipleToQueue(importedTracks);
-        const userName = peerNames[peerId] || localStorage.getItem('bloom_name') || 'Someone';
+        const userName = peerNames?.[peerId] || localStorage.getItem('bloom_name') || 'Someone';
 
         // Notify local user with 100% completed status in NotificationStrip
         window.dispatchEvent(new CustomEvent('bloom:notify', {

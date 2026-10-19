@@ -2,7 +2,7 @@
 import React, { createContext, useContext, useEffect, useState, useRef, useCallback } from 'react';
 import { useOrbit } from './OrbitContext';
 import { CustomAudioPlayer } from '../services/CustomAudioPlayer';
-import { decodeHtml, resolveTrackStream } from '../services/musicApi';
+import { decodeHtml, resolveTrackStream, getRecommendations, getLyrics } from '../services/musicApi';
 
 const PlaybackContext = createContext(null);
 
@@ -34,6 +34,16 @@ export const PlaybackProvider = ({ children }) => {
   const networkIsPlayingRef = useRef(false);
   const peerIdRef = useRef(peerId);
   const hostIdRef = useRef(hostId);
+  const isHostRef = useRef(isHost);
+  const statusRef = useRef(status);
+
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   useEffect(() => {
     hostIdRef.current = hostId;
@@ -79,8 +89,9 @@ export const PlaybackProvider = ({ children }) => {
       }
     };
     player.onEnded = () => {
-      // ONLY the Host is allowed to automatically advance the queue
-      if (isHost || peerRolesRef.current[peerIdRef.current] === 'owner') {
+      // Advance queue if solo/offline, or if we are the room host/owner
+      const canAdvance = statusRef.current !== 'connected' || isHostRef.current || peerRolesRef.current[peerIdRef.current] === 'owner';
+      if (canAdvance) {
         if (playNextRef.current) playNextRef.current(true);
       } else {
         console.log('[Playback] Local audio ended. Waiting for Host to sync next track.');
@@ -126,14 +137,18 @@ export const PlaybackProvider = ({ children }) => {
       return;
     }
     
-    const isOwner = isHost || peerRolesRef.current[peerId] === 'owner';
+    const isRoomActive = statusRef.current === 'connected';
+    const isOwner = !isRoomActive || isHost || isHostRef.current || peerRolesRef.current[peerId] === 'owner';
     if (isLocal && !isOwner) {
        console.log(`[Playback] Admin intent dispatched to Host for track: ${track.id}`);
        if (stateDb) {
+           const rawDur = track.duration || 0;
+           const normalizedDuration = rawDur > 10000 ? Math.round(rawDur / 1000) : (parseInt(rawDur, 10) || 0);
            const updatedTrack = { 
             ...track, 
             title: decodeHtml(track.title || ''),
             author: decodeHtml(track.author || ''),
+            duration: normalizedDuration,
             audioQuality: track.audioQuality || 'AUDIO' 
           };
           const resolvedIndex = targetIndex !== -1 ? targetIndex : (queueRef.current ? queueRef.current.findIndex(t => t.id === track.id) : -1);
@@ -177,15 +192,37 @@ export const PlaybackProvider = ({ children }) => {
 
       console.log(`[Playback] Stream URL resolved: ${streamUrl}`);
       
+      const rawDur = track.duration || 0;
+      const normalizedDuration = rawDur > 10000 ? Math.round(rawDur / 1000) : (parseInt(rawDur, 10) || 0);
       const updatedTrack = { 
         ...track, 
         title: decodeHtml(track.title || ''),
         author: decodeHtml(track.author || ''),
+        duration: normalizedDuration,
         audioQuality: track.audioQuality || 'AUDIO' 
       };
-      const resolvedIndex = targetIndex !== -1 
+      let resolvedIndex = targetIndex !== -1 
         ? targetIndex 
         : (queueRef.current ? queueRef.current.findIndex(t => t.id === track.id) : -1);
+
+      // If track is not in queue (e.g. selected from search or discover/trending), append it!
+      if (resolvedIndex === -1) {
+        const newQ = [...queueRef.current, updatedTrack];
+        const newOrig = originalQueueRef.current.some(t => t.id === track.id)
+          ? originalQueueRef.current
+          : [...originalQueueRef.current, updatedTrack];
+
+        queueRef.current = newQ;
+        setQueueState(newQ);
+        originalQueueRef.current = newOrig;
+        setOriginalQueue(newOrig);
+        resolvedIndex = newQ.length - 1;
+
+        if (stateDb && (isHostRef.current || statusRef.current !== 'connected' || peerRolesRef.current[peerId] === 'owner')) {
+          stateDb.put('queue', newQ).catch(e => console.warn(e));
+          stateDb.put('originalQueue', newOrig).catch(e => console.warn(e));
+        }
+      }
 
       setCurrentTrack(updatedTrack);
       setCurrentIndex(resolvedIndex);
@@ -208,7 +245,7 @@ export const PlaybackProvider = ({ children }) => {
         try {
           await stateDb.put('currentTrack', { 
             track: updatedTrack, 
-            index: targetIndex, 
+            index: resolvedIndex, 
             originator: peerId,
             startTime: startTime || 0,
             timestamp: Date.now(),
@@ -217,6 +254,21 @@ export const PlaybackProvider = ({ children }) => {
         } catch (err) {
           console.error("Failed to sync playback state:", err);
         }
+      }
+
+      // Host automatically resolves and broadcasts synchronized room lyrics
+      if (stateDb && (isHostRef.current || peerRolesRef.current[peerId] === 'owner')) {
+        getLyrics(updatedTrack.title, updatedTrack.author, updatedTrack.duration, updatedTrack.id)
+          .then(res => {
+            if (currentTrackRef.current?.id === updatedTrack.id) {
+              stateDb.put('currentLyrics', {
+                trackId: updatedTrack.id,
+                lyrics: res?.lyrics || null,
+                isSynced: !!res?.isSynced
+              }).catch(e => console.warn('[Playback] Failed to sync lyrics:', e));
+            }
+          })
+          .catch(() => {});
       }
 
 
@@ -276,7 +328,6 @@ export const PlaybackProvider = ({ children }) => {
   const isPlayingRef = useRef(false);
   const isRepeatRef = useRef(false);
   const peerRolesRef = useRef({});
-  const statusRef = useRef('disconnected');
   const mediaSessionSyncRef = useRef({ time: 0, isPlaying: false, duration: 0 });
 
   useEffect(() => {
@@ -319,15 +370,15 @@ export const PlaybackProvider = ({ children }) => {
 
   const canControl = useCallback(() => {
     if (statusRef.current !== 'connected') return true;
-    if (isHost) return true;
+    if (isHost || isHostRef.current) return true;
     const role = peerRolesRef.current[peerId];
     return role === 'owner' || role === 'admin';
-  }, [peerId, isHost]);
+  }, [peerId, isHost, peerRoles]);
 
   // ONLY Host (Room Owner) periodically syncs real audio playhead position to stateDb
   useEffect(() => {
-    const isOwner = isHost || peerRolesRef.current[peerId] === 'owner';
-    if (!isPlaying || !isOwner || !stateDb) return;
+    const isOwner = isHost || isHostRef.current || peerRolesRef.current[peerId] === 'owner';
+    if (!isPlaying || !isOwner || !stateDb || status !== 'connected') return;
     
     const interval = setInterval(() => {
       if (playerRef.current && isPlaying && !playerRef.current.audio?.paused) {
@@ -475,9 +526,9 @@ export const PlaybackProvider = ({ children }) => {
         }
         const isHostOriginator = Boolean(
           (hostIdRef.current && originator === hostIdRef.current) ||
-          (isHost && originator === peerId)
+          ((isHost || isHostRef.current) && originator === peerId)
         );
-        const isAuthorized = !originator || isHostOriginator || role === 'owner' || role === 'admin' || isHost;
+        const isAuthorized = !originator || isHostOriginator || role === 'owner' || role === 'admin' || isHost || isHostRef.current;
 
         // Standard Deduplication is handled by OrbitContext deep-equality checks.
         
@@ -717,11 +768,53 @@ export const PlaybackProvider = ({ children }) => {
 
     let nextIndex = activeIdx + 1;
     if (nextIndex >= activeQueue.length) {
-      // Reached the end of the queue: stop playback instead of looping back to the beginning
+      // Reached the end of the queue: auto-fetch recommendations for continuous radio playback!
+      const current = currentTrackRef.current;
+      if (current && (isHostRef.current || statusRef.current !== 'connected' || peerRolesRef.current[peerId] === 'owner')) {
+        console.log('[Playback] End of queue reached. Fetching recommendations for continuous autoplay...');
+        getRecommendations(current).then(recs => {
+          if (recs && recs.length > 0) {
+            const currentQ = queueRef.current;
+            const existingIds = new Set(currentQ.map(t => t.id));
+            const newRecs = recs.filter(t => !existingIds.has(t.id)).slice(0, 10);
+            if (newRecs.length > 0) {
+              const updatedQ = [...currentQ, ...newRecs];
+              queueRef.current = updatedQ;
+              setQueueState(updatedQ);
+              const updatedOrig = [...originalQueueRef.current, ...newRecs];
+              originalQueueRef.current = updatedOrig;
+              setOriginalQueue(updatedOrig);
+              if (stateDb) {
+                stateDb.put('queue', updatedQ).catch(e => console.warn(e));
+                stateDb.put('originalQueue', updatedOrig).catch(e => console.warn(e));
+              }
+              const targetIdx = currentQ.length;
+              setCurrentIndex(targetIdx);
+              currentIndexRef.current = targetIdx;
+              loadTrack(updatedQ[targetIdx], targetIdx, 0, autoPlay, peerId);
+              return;
+            }
+          }
+          console.log('[Playback] No more recommendations available. Stopping playback.');
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          playerRef.current?.pause();
+          if (stateDb) {
+            stateDb.put('isPlaying', { status: false, originator: peerId }).catch(e => console.warn('Sync Failed', e));
+          }
+        }).catch(err => {
+          console.warn('[Playback] Recommendations fetch failed:', err);
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          playerRef.current?.pause();
+        });
+        return;
+      }
+
       console.log('[Playback] End of queue reached. Stopping playback.');
       setIsPlaying(false);
       isPlayingRef.current = false;
-      const isOwner = isHost || peerRolesRef.current[peerId] === 'owner';
+      const isOwner = isHostRef.current || peerRolesRef.current[peerId] === 'owner';
       if (isOwner) {
         playerRef.current?.pause();
       }
@@ -731,7 +824,8 @@ export const PlaybackProvider = ({ children }) => {
       return;
     }
 
-    const isOwner = isHost || peerRolesRef.current[peerId] === 'owner';
+    const isRoomActive = statusRef.current === 'connected';
+    const isOwner = !isRoomActive || isHost || isHostRef.current || peerRolesRef.current[peerId] === 'owner';
     if (!isOwner) {
       // Optimistic UI updates
       setCurrentIndex(nextIndex);
@@ -786,9 +880,11 @@ export const PlaybackProvider = ({ children }) => {
 
   const addToQueue = useCallback((track) => {
     if (!canControl()) return;
-    if (originalQueueRef.current.some(t => t.id === track.id)) return;
+    if (queueRef.current.some(t => t.id === track.id)) return;
 
-    const newOrig = [...originalQueueRef.current, track];
+    const newOrig = originalQueueRef.current.some(t => t.id === track.id)
+      ? originalQueueRef.current
+      : [...originalQueueRef.current, track];
     const newQ = [...queueRef.current, track];
 
     originalQueueRef.current = newOrig;
@@ -810,7 +906,14 @@ export const PlaybackProvider = ({ children }) => {
   const addMultipleToQueue = useCallback((tracks) => {
     if (!canControl() || !tracks || tracks.length === 0) return;
 
-    const uniqueTracks = tracks.filter(track => !originalQueueRef.current.some(t => t.id === track.id));
+    const currentIds = new Set(queueRef.current.map(t => t.id));
+    const uniqueTracks = [];
+    for (const track of tracks) {
+      if (track && track.id && !currentIds.has(track.id)) {
+        currentIds.add(track.id);
+        uniqueTracks.push(track);
+      }
+    }
     if (uniqueTracks.length === 0) return;
 
     const newOrig = [...originalQueueRef.current, ...uniqueTracks];
@@ -826,7 +929,12 @@ export const PlaybackProvider = ({ children }) => {
       stateDb.put('originalQueue', newOrig).catch(e => console.warn(e));
       stateDb.put('queue', newQ).catch(e => console.warn(e));
     }
-  }, [canControl, stateDb]);
+
+    // Auto-start playback if nothing was playing and queue was empty
+    if (!currentTrackRef.current && queueRef.current.length === uniqueTracks.length) {
+      loadTrack(uniqueTracks[0], 0, 0, true, peerId);
+    }
+  }, [canControl, stateDb, loadTrack, peerId]);
 
   const removeFromQueue = useCallback((indexToRemove) => {
     if (!canControl()) return;
@@ -851,13 +959,25 @@ export const PlaybackProvider = ({ children }) => {
       }
     }
 
-    // Adjust index if we removed something before the current track
+    // Adjust index if we removed something before or at the current track
     if (indexToRemove < currentIndexRef.current) {
       const newIndex = currentIndexRef.current - 1;
       currentIndexRef.current = newIndex;
       setCurrentIndex(newIndex);
+    } else if (indexToRemove === currentIndexRef.current) {
+      if (newQ.length === 0) {
+        stopPlayback();
+        setCurrentTrack(null);
+        setCurrentIndex(-1);
+        currentIndexRef.current = -1;
+      } else {
+        const nextIdx = indexToRemove < newQ.length ? indexToRemove : newQ.length - 1;
+        setCurrentIndex(nextIdx);
+        currentIndexRef.current = nextIdx;
+        loadTrack(newQ[nextIdx], nextIdx, 0, isPlayingRef.current, peerId);
+      }
     }
-  }, [canControl, stateDb]);
+  }, [canControl, stateDb, stopPlayback, loadTrack, peerId]);
 
   const reorderQueue = useCallback((fromIndex, toIndex) => {
     if (!canControl()) return;
@@ -873,6 +993,20 @@ export const PlaybackProvider = ({ children }) => {
 
     queueRef.current = newQ;
     setQueueState(newQ);
+
+    // Also update originalQueue order if not currently shuffled
+    if (!isShuffled) {
+      const orig = [...originalQueueRef.current];
+      const fromOrigIdx = orig.findIndex(t => t.id === movedItem.id);
+      if (fromOrigIdx !== -1) {
+        orig.splice(fromOrigIdx, 1);
+        const toOrigIdx = Math.min(toIndex, orig.length);
+        orig.splice(toOrigIdx, 0, movedItem);
+        originalQueueRef.current = orig;
+        setOriginalQueue(orig);
+        if (stateDb) stateDb.put('originalQueue', orig).catch(e => console.warn(e));
+      }
+    }
 
     let newCurrentIndex = currentIndexRef.current;
     if (currentTrackRef.current) {
@@ -904,7 +1038,7 @@ export const PlaybackProvider = ({ children }) => {
         }).catch(e => console.warn(e));
       }
     }
-  }, [canControl, stateDb, peerId]);
+  }, [canControl, stateDb, peerId, isShuffled]);
 
   const moveQueueItem = useCallback((index, direction) => {
     const targetIndex = direction === 'up' ? index - 1 : index + 1;
@@ -998,7 +1132,10 @@ export const PlaybackProvider = ({ children }) => {
       };
 
       setHandler('play', () => {
-        if (!isPlayingRef.current) togglePlay();
+        if (!isPlayingRef.current) {
+          if (canControl()) togglePlay();
+          else togglePlay(true);
+        }
       });
       setHandler('pause', () => {
         if (isPlayingRef.current) togglePlay();
@@ -1024,7 +1161,7 @@ export const PlaybackProvider = ({ children }) => {
         stopPlayback();
       });
     }
-  }, [togglePlay, playPrev, playNext, seek, stopPlayback, duration]);
+  }, [togglePlay, playPrev, playNext, seek, stopPlayback, duration, canControl]);
 
   // Sync Media Session Position State (Progress Bar) — throttled to avoid per-frame calls
   useEffect(() => {
@@ -1060,15 +1197,21 @@ export const PlaybackProvider = ({ children }) => {
         };
       }
     }
-  }, [isPlaying, duration, playerRef.current]);
+  }, [isPlaying, duration, playerRef]);
+
+  const playNotification = useCallback((url) => {
+    if (playerRef.current?.playNotification) {
+      playerRef.current.playNotification(url);
+    }
+  }, []);
 
   const value = React.useMemo(() => ({
       isPlaying, isLoading, currentTrack, queue, originalQueue, addToQueue, addMultipleToQueue, removeFromQueue, clearQueue, reorderQueue, moveQueueItem, currentIndex, setCurrentIndex,
       duration, loadTrack, togglePlay, stopPlayback, seek,
       volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat,
       playNext, playPrev, error, setError, isExpanded, setIsExpanded,
-      playerRef, networkIsPlaying, soundMode, setSoundMode
-  }), [isPlaying, isLoading, currentTrack, queue, originalQueue, addToQueue, addMultipleToQueue, removeFromQueue, clearQueue, reorderQueue, moveQueueItem, currentIndex, duration, loadTrack, togglePlay, stopPlayback, seek, volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat, playNext, playPrev, error, setError, isExpanded, setIsExpanded, networkIsPlaying, soundMode, setSoundMode]);
+      playerRef, networkIsPlaying, soundMode, setSoundMode, canControl: canControl(), playNotification
+  }), [isPlaying, isLoading, currentTrack, queue, originalQueue, addToQueue, addMultipleToQueue, removeFromQueue, clearQueue, reorderQueue, moveQueueItem, currentIndex, duration, loadTrack, togglePlay, stopPlayback, seek, volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat, playNext, playPrev, error, setError, isExpanded, setIsExpanded, networkIsPlaying, soundMode, setSoundMode, canControl, playNotification]);
 
   return (
     <PlaybackContext.Provider value={value}>

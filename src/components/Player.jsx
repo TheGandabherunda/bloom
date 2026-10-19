@@ -85,7 +85,7 @@ const Visualizer = React.memo(({ playerRef, isExpanded, isFullscreen, isPlaying 
 });
 
 const formatTime = (seconds) => {
-  if (isNaN(seconds)) return "0:00";
+  if (!seconds || isNaN(seconds) || !isFinite(seconds) || seconds < 0) return "0:00";
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${s < 10 ? '0' : ''}${s}`;
@@ -310,12 +310,9 @@ const Player = ({ activeMobileView }) => {
     setIsExpanded,
     playerRef,
     soundMode,
-    setSoundMode
+    setSoundMode,
+    canControl
   } = usePlayback();
-  const { peerId, peerRoles, isHost } = useOrbit();
-  
-  const role = (peerId && isHost) ? 'owner' : (peerRoles[peerId] || 'peer');
-  const canControl = Boolean(isHost || role === 'owner' || role === 'admin');
 
   const [showPlayAnim, setShowPlayAnim] = useState(false);
   const animTimeout = useRef(null);
@@ -684,7 +681,7 @@ const Player = ({ activeMobileView }) => {
 
         {/* Right Side: Shuffle, Repeat, Volume */}
         <div className="flex items-center justify-end gap-6 w-1/3">
-          <div className={`flex items-center gap-4 ${!canControl ? 'opacity-50 pointer-events-none' : ''}`}>
+          <div className="flex items-center gap-4">
             <button 
               onClick={(e) => { 
                 e.stopPropagation(); 
@@ -700,18 +697,20 @@ const Player = ({ activeMobileView }) => {
             >
               <span className="material-symbols-rounded text-[24px] leading-none">lyrics</span>
             </button>
-            <button 
-              onClick={(e) => { e.stopPropagation(); setIsShuffled(!isShuffled); }} 
-              className={`transition-colors flex items-center justify-center ${isShuffled ? 'text-[var(--color-primary)]' : 'text-white/40 hover:text-white'}`}
-            >
-              <span className="material-symbols-rounded text-[26px] leading-none">shuffle</span>
-            </button>
-            <button 
-              onClick={(e) => { e.stopPropagation(); setIsRepeat(!isRepeat); }} 
-              className={`transition-colors flex items-center justify-center ${isRepeat ? 'text-[var(--color-primary)]' : 'text-white/40 hover:text-white'}`}
-            >
-              <span className="material-symbols-rounded text-[26px] leading-none">{isRepeat ? 'repeat_on' : 'repeat'}</span>
-            </button>
+            <div className={`flex items-center gap-4 ${!canControl ? 'opacity-50 pointer-events-none' : ''}`}>
+              <button 
+                onClick={(e) => { e.stopPropagation(); setIsShuffled(!isShuffled); }} 
+                className={`transition-colors flex items-center justify-center ${isShuffled ? 'text-[var(--color-primary)]' : 'text-white/40 hover:text-white'}`}
+              >
+                <span className="material-symbols-rounded text-[26px] leading-none">shuffle</span>
+              </button>
+              <button 
+                onClick={(e) => { e.stopPropagation(); setIsRepeat(!isRepeat); }} 
+                className={`transition-colors flex items-center justify-center ${isRepeat ? 'text-[var(--color-primary)]' : 'text-white/40 hover:text-white'}`}
+              >
+                <span className="material-symbols-rounded text-[26px] leading-none">{isRepeat ? 'repeat_on' : 'repeat'}</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-3 group/vol" onClick={(e) => e.stopPropagation()}>
@@ -752,7 +751,7 @@ const Player = ({ activeMobileView }) => {
             <PlayerTrackSkeleton />
           ) : error ? (
             <div 
-              className={`flex items-center gap-2 min-w-0 ${error.toLowerCase().includes('interact') ? 'text-[var(--color-primary)] cursor-pointer' : 'text-red-400'}`}
+              className={`flex items-center gap-2 min-w-0 pointer-events-auto ${error.toLowerCase().includes('interact') ? 'text-[var(--color-primary)] cursor-pointer' : 'text-red-400'}`}
               onClick={(e) => {
                 if (error.toLowerCase().includes('interact')) {
                   e.stopPropagation();

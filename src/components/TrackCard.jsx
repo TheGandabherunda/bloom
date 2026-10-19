@@ -67,7 +67,7 @@ const TrackCard = React.memo(({ track, onClick, addToQueue }) => {
               onClick={async (e) => {
                 e.stopPropagation();
                 addToQueue(track);
-                const userName = peerNames[peerId] || localStorage.getItem('bloom_name') || 'Someone';
+                const userName = peerNames?.[peerId] || localStorage.getItem('bloom_name') || 'Someone';
                 const systemMsg = { text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
                 window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: systemMsg }));
                 if (chatDb) {
@@ -120,7 +120,7 @@ const TrackCard = React.memo(({ track, onClick, addToQueue }) => {
               onClick={async (e) => {
                 e.stopPropagation();
                 addToQueue(track);
-                const userName = peerNames[peerId] || localStorage.getItem('bloom_name') || 'Someone';
+                const userName = peerNames?.[peerId] || localStorage.getItem('bloom_name') || 'Someone';
                 const systemMsg = { text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
                 window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: systemMsg }));
                 if (chatDb) {

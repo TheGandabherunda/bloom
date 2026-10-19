@@ -52,29 +52,39 @@ function App() {
     setConfig({ ...baseConfig, nostrPk: pk, nostrSk: sk, relays: userRelays });
   };
 
+  const configRef = React.useRef(config);
   useEffect(() => {
-    // Parse URL hash for invites
-    const hashPart = window.location.hash.substring(1);
-    if (hashPart) {
-      const [roomId, query] = hashPart.split('?');
-      if (roomId) {
-        setHasInvite(true);
-        setInviteRoomId(roomId);
-        
-        // If already logged in and have an invite, go straight to the room
-        if (isLoggedIn) {
-          const params = new URLSearchParams(query || '');
-          const hostId = params.get('host');
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    const handleHashCheck = () => {
+      const hashPart = window.location.hash.substring(1);
+      if (hashPart) {
+        const [roomId, query] = hashPart.split('?');
+        if (roomId) {
+          setHasInvite(true);
+          setInviteRoomId(roomId);
           
-          fetchKeysAndSetConfig({
-            roomId,
-            isHost: sessionStorage.getItem(`bloom_host_${roomId}`) === 'true',
-            displayName: localStorage.getItem('bloom_name'),
-            hostId
-          });
+          if (isLoggedIn) {
+            const params = new URLSearchParams(query || '');
+            const hostId = params.get('host');
+            
+            if (configRef.current && configRef.current.roomId === roomId) return;
+            fetchKeysAndSetConfig({
+              roomId,
+              isHost: sessionStorage.getItem(`bloom_host_${roomId}`) === 'true',
+              displayName: localStorage.getItem('bloom_name'),
+              hostId
+            });
+          }
         }
       }
-    }
+    };
+
+    handleHashCheck();
+    window.addEventListener('hashchange', handleHashCheck);
+    return () => window.removeEventListener('hashchange', handleHashCheck);
   }, [isLoggedIn]);
 
   const handleLogin = (loginData) => {
@@ -83,6 +93,8 @@ function App() {
   };
 
   const handleJoinLobby = (roomId, hostId, roomName) => {
+    setIsMinimized(false);
+    window.location.hash = roomId + (hostId ? `?host=${hostId}` : '');
     fetchKeysAndSetConfig({
       roomId,
       roomName: roomName && !roomName.startsWith('bloom-') ? roomName : null,
@@ -94,6 +106,8 @@ function App() {
 
   const handleCreateRoom = (roomId, isPublic, roomName) => {
     sessionStorage.setItem(`bloom_host_${roomId}`, 'true');
+    setIsMinimized(false);
+    window.location.hash = roomId;
     const finalName = roomName && !roomName.startsWith('bloom-') ? roomName : 'Bloom Party';
     fetchKeysAndSetConfig({
       roomId,

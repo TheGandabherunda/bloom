@@ -5,7 +5,7 @@ import { usePlayback } from '../context/PlaybackContext';
 import Search from './Search';
 import Player from './Player';
 import Sidebar from './Sidebar';
-import { getRecommendations, getTopVideos, getMix, getTrendingByLocation } from '../services/musicApi';
+import { getRecommendations, getTopVideos, getTrendingByLocation } from '../services/musicApi';
 import { extractDominantColors, extractPrimaryColor } from '../utils/colorExtractor';
 import TrackCard from './TrackCard';
 import { AppInitSkeleton, TrackGridSkeleton } from './Skeleton';
@@ -13,13 +13,10 @@ import EditPartyNameModal from './EditPartyNameModal';
 
 const Layout = ({ config, onLeave, onMinimize }) => {
   const { initP2P, stopP2P, status, peerId, peerRoles, isHost, hostId, getConnectedRelays, deleteRoom } = useOrbit();
-  const { isPlaying, currentTrack, setIsExpanded, loadTrack, addToQueue, stopPlayback, error, togglePlay, networkIsPlaying, isLoading, playerRef } = usePlayback();
+  const { isPlaying, currentTrack, setIsExpanded, loadTrack, addToQueue, stopPlayback, error, togglePlay, networkIsPlaying, isLoading, playerRef, canControl } = usePlayback();
   const [showSearch, setShowSearch] = useState(false);
   const [overlayDismissed, setOverlayDismissed] = useState(false);
-  
   const isHostUser = Boolean(config?.isHost || isHost || (peerId && peerRoles?.[peerId] === 'owner'));
-  const role = isHostUser ? 'owner' : (peerRoles ? peerRoles[peerId] || 'peer' : 'peer');
-  const canControl = Boolean(isHostUser || role === 'owner' || role === 'admin');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMobileView, setActiveMobileView] = useState('home');
   const [activeSidebarTab, setActiveSidebarTab] = useState('queue');
@@ -118,6 +115,16 @@ const Layout = ({ config, onLeave, onMinimize }) => {
       }
     }
   }, [currentTrack]);
+
+  useEffect(() => {
+    if (isPlaying) {
+      setOverlayDismissed(false);
+    }
+  }, [isPlaying]);
+
+  useEffect(() => {
+    setOverlayDismissed(false);
+  }, [currentTrack?.id, config?.roomId]);
 
 
   const [roomName, setRoomName] = useState(
@@ -512,47 +519,11 @@ const Layout = ({ config, onLeave, onMinimize }) => {
   );
 };
 
-const TrendingSection = () => {
-  const [items, setItems] = useState([]);
-  const { loadTrack, addToQueue } = usePlayback();
-  const { peerId, peerRoles, isHost } = useOrbit();
-  const isHostUser = Boolean(isHost || (peerId && peerRoles?.[peerId] === 'owner'));
-  const role = isHostUser ? 'owner' : (peerRoles ? peerRoles[peerId] || 'peer' : 'peer');
-  const canControl = Boolean(isHostUser || role === 'owner' || role === 'admin');
-
-  useEffect(() => {
-    const fetch = async () => {
-      try {
-        const data = await getMix('001098c806426de17f57eb9d79b8ec'); // Popular mix seed
-        setItems(data.slice(0, 10));
-      } catch (e) {
-        // Fallback or silent fail
-      }
-    };
-    fetch();
-  }, []);
-  if (items.length === 0) return null;
-  return (
-    <div>
-      <HomeSection 
-        title="Trending Now" 
-        icon="trending_up" 
-        items={items} 
-        onItemClick={canControl ? (track) => loadTrack(track, -1) : undefined} 
-        addToQueue={canControl ? addToQueue : undefined} 
-      />
-    </div>
-  );
-};
 
 const RecommendationsFeed = ({ track }) => {
   const [recs, setRecs] = useState([]);
   const [loading, setLoading] = useState(true);
-  const { loadTrack, addToQueue } = usePlayback();
-  const { peerId, peerRoles, isHost } = useOrbit();
-  const isHostUser = Boolean(isHost || (peerId && peerRoles?.[peerId] === 'owner'));
-  const role = isHostUser ? 'owner' : (peerRoles ? peerRoles[peerId] || 'peer' : 'peer');
-  const canControl = Boolean(isHostUser || role === 'owner' || role === 'admin');
+  const { loadTrack, addToQueue, canControl } = usePlayback();
 
   useEffect(() => {
     setLoading(true);

@@ -78,24 +78,6 @@ export class CustomAudioPlayer {
     this.lastTime = -1;
     this.stallCount = 0;
     
-    // 🚨 CORS BYPASS DETECTOR 🚨
-    // Runs globally every 2 seconds to check if WebAudio is actually receiving data
-    setInterval(() => {
-      if (this.isPlaying && this.audioContext.state === 'running') {
-        const testArray = new Uint8Array(this.analyser.frequencyBinCount);
-        this.analyser.getByteFrequencyData(testArray);
-        let isDead = true;
-        for (let i = 0; i < 20; i++) {
-          if (testArray[i] > 0) {
-            isDead = false;
-            break;
-          }
-        }
-        if (isDead) {
-          console.error("🚨 CORS BYPASS DETECTED 🚨: The music server (saavncdn) is not sending CORS headers. Your browser has completely disabled the Equalizer to prevent data theft. You are hearing the RAW, un-EQ'd audio straight from the browser.");
-        }
-      }
-    }, 2000);
 
     // Centralized Visualizer Engine
     this.visualizers = [];
@@ -128,13 +110,10 @@ export class CustomAudioPlayer {
       lastAudioTime = this.audio.currentTime;
 
       // Dispatch single read to all subscribers
-      for (const callback of this.timeListeners) {
-        callback(this.audio.currentTime);
-      }
-      
-      // Auto-recover AudioContext suspended in background
-      if (this.isPlaying && this.audioContext && this.audioContext.state === 'suspended') {
-        this.audioContext.resume().catch(() => {});
+      for (const callback of [...this.timeListeners]) {
+        try {
+          callback(this.audio.currentTime);
+        } catch (e) {}
       }
     });
 
@@ -240,8 +219,10 @@ export class CustomAudioPlayer {
       this.analyser.getByteFrequencyData(this.frequencyDataArray);
       
       // Dispatch single read to all subscribers
-      for (const callback of this.visualizers) {
-        callback(this.frequencyDataArray);
+      for (const callback of [...this.visualizers]) {
+        try {
+          callback(this.frequencyDataArray);
+        } catch (e) {}
       }
     };
     this.visualizerFrameId = requestAnimationFrame(loop);
@@ -454,8 +435,17 @@ export class CustomAudioPlayer {
 
       const cleanup = () => {
         clearTimeout(timeoutId);
+        this.audio.removeEventListener('loadedmetadata', onLoadedMetadata);
         this.audio.removeEventListener('canplay', onCanPlay);
         this.audio.removeEventListener('error', onError);
+      };
+
+      const onLoadedMetadata = () => {
+        if (startTime > 0 && !isNaN(this.audio.duration) && startTime < this.audio.duration) {
+          try {
+            this.audio.currentTime = startTime;
+          } catch (e) {}
+        }
       };
 
       const onCanPlay = () => {
@@ -464,7 +454,9 @@ export class CustomAudioPlayer {
         this.rejectActiveLoad = null;
         if (startTime > 0 && !isNaN(this.audio.duration) && startTime < this.audio.duration) {
           try {
-            this.audio.currentTime = startTime;
+            if (Math.abs(this.audio.currentTime - startTime) > 0.5) {
+              this.audio.currentTime = startTime;
+            }
           } catch (e) {
             console.warn('[AudioPlayer] Failed to set startTime in onCanPlay:', e);
           }
@@ -480,10 +472,9 @@ export class CustomAudioPlayer {
         reject(new Error(err ? `Error ${err.code}: ${err.message}` : 'Failed to load audio stream'));
       };
 
+      this.audio.addEventListener('loadedmetadata', onLoadedMetadata);
       this.audio.addEventListener('canplay', onCanPlay);
       this.audio.addEventListener('error', onError);
-
-      this.audio.load();
 
       // Protect against infinite hangs if the network drops but browser doesn't fire error
       timeoutId = setTimeout(() => {
@@ -498,6 +489,7 @@ export class CustomAudioPlayer {
 
   play() {
     if (this.isAborted) return Promise.resolve();
+    if (this.audio && !this.audio.paused) return Promise.resolve();
     
     // Fire off audioContext.resume() without awaiting it to avoid breaking the synchronous user gesture chain
     if (this.audioContext && this.audioContext.state === 'suspended') {
@@ -543,6 +535,29 @@ export class CustomAudioPlayer {
   seek(time) {
     if (this.audio) {
       this.audio.currentTime = time;
+    }
+  }
+
+  async playNotification(url = '/assets/noti.mp3') {
+    if (!this.audioContext || this.isAborted) return;
+    try {
+      if (this.audioContext.state === 'suspended') {
+        await this.audioContext.resume().catch(() => {});
+      }
+      if (!this._notiBuffer) {
+        const response = await fetch(url);
+        const arrayBuffer = await response.arrayBuffer();
+        this._notiBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+      }
+      const source = this.audioContext.createBufferSource();
+      source.buffer = this._notiBuffer;
+      const gainNode = this.audioContext.createGain();
+      gainNode.gain.value = 0.5;
+      source.connect(gainNode);
+      gainNode.connect(this.audioContext.destination);
+      source.start(0);
+    } catch (e) {
+      // Ignore notification audio failures
     }
   }
 

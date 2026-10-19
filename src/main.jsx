@@ -3,11 +3,13 @@ import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
 import './index.css'
 
-// Strip intensive console logging to prevent JS thread locking and UI lag during audio/p2p sync
-const noop = () => {};
-console.log = noop;
-console.info = noop;
-console.debug = noop;
+// Strip intensive console logging in production to prevent JS thread locking and UI lag
+if (import.meta.env.PROD) {
+  const noop = () => {};
+  console.log = noop;
+  console.info = noop;
+  console.debug = noop;
+}
 
 // Register Service Worker in production for PWA App Shell caching; unregister in dev
 if ('serviceWorker' in navigator) {
