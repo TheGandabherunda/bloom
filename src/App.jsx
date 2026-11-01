@@ -49,7 +49,15 @@ function App() {
     }
     
     const userRelays = await getUserRelays();
-    setConfig({ ...baseConfig, nostrPk: pk, nostrSk: sk, relays: userRelays });
+    const inviteRelays = baseConfig.invitedRelays || [];
+    const combinedRelays = [
+      ...new Set([
+        ...inviteRelays,
+        ...(baseConfig.relays || []),
+        ...userRelays
+      ])
+    ];
+    setConfig({ ...baseConfig, nostrPk: pk, nostrSk: sk, relays: combinedRelays });
   };
 
   const configRef = React.useRef(config);
@@ -69,13 +77,21 @@ function App() {
           if (isLoggedIn) {
             const params = new URLSearchParams(query || '');
             const hostId = params.get('host');
+            const nameParam = params.get('name');
+            const inviteName = nameParam ? decodeURIComponent(nameParam) : null;
+            const rParam = params.get('r');
+            const invitedRelays = rParam
+              ? rParam.split(',').map(r => r.trim()).filter(Boolean).map(r => (r.startsWith('ws://') || r.startsWith('wss://')) ? r : `wss://${r}`)
+              : [];
             
             if (configRef.current && configRef.current.roomId === roomId) return;
             fetchKeysAndSetConfig({
               roomId,
+              roomName: inviteName || null,
               isHost: sessionStorage.getItem(`bloom_host_${roomId}`) === 'true',
               displayName: localStorage.getItem('bloom_name'),
-              hostId
+              hostId,
+              invitedRelays
             });
           }
         }

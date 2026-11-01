@@ -20,6 +20,9 @@ export const PlaybackProvider = ({ children }) => {
   const [error, setError] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [hasTrackEnded, setHasTrackEnded] = useState(false);
+  const endedTrackIdRef = useRef(null);
+  const fallbackAdvanceTimeoutRef = useRef(null);
   const [networkIsPlaying, setNetworkIsPlaying] = useState(false);
   const [soundMode, setSoundModeState] = useState(() => {
     return localStorage.getItem('bloom_sound_mode') || 'enhanced';
@@ -94,7 +97,24 @@ export const PlaybackProvider = ({ children }) => {
       if (canAdvance) {
         if (playNextRef.current) playNextRef.current(true);
       } else {
-        console.log('[Playback] Local audio ended. Waiting for Host to sync next track.');
+        console.log(`[Playback] Local audio ended for "${currentTrackRef.current?.title || "track"}". Waiting for Host to sync next track.`);
+        endedTrackIdRef.current = currentTrackRef.current?.id || null;
+        setHasTrackEnded(true);
+        
+        // Fallback: If host is unresponsive or disconnected, check if store advanced
+        if (fallbackAdvanceTimeoutRef.current) clearTimeout(fallbackAdvanceTimeoutRef.current);
+        fallbackAdvanceTimeoutRef.current = setTimeout(async () => {
+          if (endedTrackIdRef.current && stateDb) {
+            try {
+              const syncedTrack = await stateDb.get('currentTrack');
+              const t = syncedTrack?.track || syncedTrack;
+              if (t && t.id !== endedTrackIdRef.current) {
+                console.log('[Playback] Fallback: Host advanced track in store. Loading synced track now.');
+                loadTrack(t, syncedTrack.index !== undefined ? syncedTrack.index : -1, syncedTrack.startTime || 0, true, 'fallback-sync');
+              }
+            } catch (e) {}
+          }
+        }, 12000);
       }
     };
     player.onBuffering = (isBuffering) => {
@@ -224,6 +244,14 @@ export const PlaybackProvider = ({ children }) => {
         }
       }
 
+      // Synchronously update currentTrackRef immediately so interval and event handlers are never stale
+      currentTrackRef.current = updatedTrack;
+      endedTrackIdRef.current = null;
+      setHasTrackEnded(false);
+      if (fallbackAdvanceTimeoutRef.current) {
+        clearTimeout(fallbackAdvanceTimeoutRef.current);
+        fallbackAdvanceTimeoutRef.current = null;
+      }
       setCurrentTrack(updatedTrack);
       setCurrentIndex(resolvedIndex);
       currentIndexRef.current = resolvedIndex;
@@ -283,7 +311,7 @@ export const PlaybackProvider = ({ children }) => {
     } catch (err) {
       console.error('[Playback] Load Track Error:', err);
 
-      if (err.name === 'AbortError') {
+      if (err.name === 'AbortError' || err.message?.includes('aborted')) {
         return; // Ignore, another loadTrack interrupted this one
       }
 
@@ -381,16 +409,23 @@ export const PlaybackProvider = ({ children }) => {
     if (!isPlaying || !isOwner || !stateDb || status !== 'connected') return;
     
     const interval = setInterval(() => {
-      if (playerRef.current && isPlaying && !playerRef.current.audio?.paused) {
+      // Guard: Do not sync while a track transition or load is in progress
+      if (loadingTrackId.current) return;
+      const activeTrack = currentTrackRef.current;
+      if (!activeTrack?.id) return;
+      
+      if (playerRef.current && isPlaying && !playerRef.current.audio?.paused && !playerRef.current.audio?.ended) {
         const curTime = playerRef.current.getCurrentTime();
-        if (curTime > 0) {
-          stateDb.put('currentTime', { time: curTime, trackId: currentTrackRef.current?.id, originator: peerId, timestamp: Date.now() }).catch(() => {});
+        const dur = activeTrack.duration || 0;
+        // Do not broadcast if within 1.5s of track completion (transition boundary)
+        if (curTime > 0 && (dur === 0 || curTime < dur - 1.5)) {
+          stateDb.put('currentTime', { time: curTime, trackId: activeTrack.id, originator: peerId, timestamp: Date.now() }).catch(() => {});
         }
       }
     }, 4000);
 
     return () => clearInterval(interval);
-  }, [isPlaying, stateDb, peerId, peerRoles]);
+  }, [isPlaying, stateDb, peerId, peerRoles, status]);
 
   // Initial Sync from OrbitDB
   useEffect(() => {
@@ -585,6 +620,8 @@ export const PlaybackProvider = ({ children }) => {
           console.log(`[Orbit Sync] Received currentTrack update: id=${track?.id}, index=${index}, computedLiveTime=${computedLiveTime}`);
           if (track?.id !== currentTrackRef.current?.id) {
              console.log(`[Orbit Sync] Loading synced track...`);
+             endedTrackIdRef.current = null;
+             setHasTrackEnded(false);
              loadTrack(track, index, computedLiveTime, shouldPlay, 'network-sync');
           } else {
              if (index !== -1) {
@@ -611,13 +648,28 @@ export const PlaybackProvider = ({ children }) => {
           
           if (trackId && currentTrackRef.current?.id !== trackId) return; // Ignore stale time updates
           
+          // If track has already finished locally on listener, NEVER rewind back into it!
+          if (endedTrackIdRef.current && endedTrackIdRef.current === trackId) {
+            return;
+          }
+          
           let targetTime = time;
           // Compensate for relay transit delay if timestamp is present (capped at 5s to guard against local clock drift)
           if (timestamp && typeof timestamp === 'number') {
             const transitLatency = Math.max(0, Math.min(5, (Date.now() - timestamp) / 1000));
             targetTime += transitLatency;
           }
-          if (Math.abs(playerRef.current?.getCurrentTime() - targetTime) > 3) {
+          
+          const curPos = playerRef.current?.getCurrentTime() || 0;
+          const dur = currentTrackRef.current?.duration || 0;
+          
+          // Guard against stale rewind packets at the end of track
+          if (dur > 20 && curPos > dur * 0.9 && targetTime < 10) {
+            console.log(`[Playback] Ignored backward rewind near track end: curPos=${curPos}, targetTime=${targetTime}, dur=${dur}`);
+            return;
+          }
+          
+          if (Math.abs(curPos - targetTime) > 3) {
             playerRef.current?.seek(targetTime);
           }
         } else if (key === 'queue') {
@@ -682,6 +734,11 @@ export const PlaybackProvider = ({ children }) => {
     
     if (forceLocal) {
       setError(null);
+      // If track has ended locally and no new track is active, wait for host to transition
+      if (endedTrackIdRef.current && endedTrackIdRef.current === currentTrackRef.current?.id) {
+        console.log('[Playback] togglePlay ignored: local track already ended, waiting for host transition.');
+        return;
+      }
       await playerRef.current?.play().catch(e => console.warn('Still blocked', e));
       setIsPlaying(true);
       isPlayingRef.current = true;
@@ -1210,8 +1267,8 @@ export const PlaybackProvider = ({ children }) => {
       duration, loadTrack, togglePlay, stopPlayback, seek,
       volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat,
       playNext, playPrev, error, setError, isExpanded, setIsExpanded,
-      playerRef, networkIsPlaying, soundMode, setSoundMode, canControl: canControl(), playNotification
-  }), [isPlaying, isLoading, currentTrack, queue, originalQueue, addToQueue, addMultipleToQueue, removeFromQueue, clearQueue, reorderQueue, moveQueueItem, currentIndex, duration, loadTrack, togglePlay, stopPlayback, seek, volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat, playNext, playPrev, error, setError, isExpanded, setIsExpanded, networkIsPlaying, soundMode, setSoundMode, canControl, playNotification]);
+      playerRef, networkIsPlaying, soundMode, setSoundMode, canControl: canControl(), playNotification, hasTrackEnded
+  }), [isPlaying, isLoading, currentTrack, queue, originalQueue, addToQueue, addMultipleToQueue, removeFromQueue, clearQueue, reorderQueue, moveQueueItem, currentIndex, duration, loadTrack, togglePlay, stopPlayback, seek, volume, setVolume, isShuffled, setIsShuffled, isRepeat, setIsRepeat, playNext, playPrev, error, setError, isExpanded, setIsExpanded, networkIsPlaying, soundMode, setSoundMode, canControl, playNotification, hasTrackEnded]);
 
   return (
     <PlaybackContext.Provider value={value}>

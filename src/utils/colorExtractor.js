@@ -1,3 +1,4 @@
+/* eslint-disable no-empty */
 const dominantColorsCache = new Map();
 const primaryColorCache = new Map();
 

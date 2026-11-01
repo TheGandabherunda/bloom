@@ -11,9 +11,34 @@ import TrackCard from './TrackCard';
 import { AppInitSkeleton, TrackGridSkeleton } from './Skeleton';
 import EditPartyNameModal from './EditPartyNameModal';
 
+const copyToClipboard = async (text) => {
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    textArea.style.position = "fixed";
+    textArea.style.left = "-999999px";
+    textArea.style.top = "-999999px";
+    textArea.setAttribute("readonly", "");
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    const successful = document.execCommand("copy");
+    document.body.removeChild(textArea);
+    if (successful) return true;
+  } catch (err) {
+    console.error("Fallback clipboard copy failed:", err);
+  }
+  return false;
+};
 const Layout = ({ config, onLeave, onMinimize }) => {
   const { initP2P, stopP2P, status, peerId, peerRoles, isHost, hostId, getConnectedRelays, deleteRoom } = useOrbit();
-  const { isPlaying, currentTrack, setIsExpanded, loadTrack, addToQueue, stopPlayback, error, togglePlay, networkIsPlaying, isLoading, playerRef, canControl } = usePlayback();
+  const { isPlaying, currentTrack, setIsExpanded, loadTrack, addToQueue, stopPlayback, error, togglePlay, networkIsPlaying, isLoading, playerRef, canControl, hasTrackEnded } = usePlayback();
   const [showSearch, setShowSearch] = useState(false);
   const [overlayDismissed, setOverlayDismissed] = useState(false);
   const isHostUser = Boolean(config?.isHost || isHost || (peerId && peerRoles?.[peerId] === 'owner'));
@@ -236,26 +261,43 @@ const Layout = ({ config, onLeave, onMinimize }) => {
 
               <button
                 title="Copy invite link"
-                onClick={() => {
+                onClick={async () => {
                   let inviteLink = window.location.href;
                   try {
-                    const relays = getConnectedRelays?.() || [];
-                    if (relays.length > 0) {
-                      const rString = relays.map(r => r.replace('wss://', '').replace('ws://', '')).join(',');
-                      const url = new URL(window.location.href);
-                      const [hashPath, hashQuery] = url.hash.substring(1).split('?');
-                      const params = new URLSearchParams(hashQuery || '');
+                    const connectedRelays = getConnectedRelays?.() || [];
+                    const activeRelays = connectedRelays.length > 0
+                      ? connectedRelays
+                      : (config?.relays?.length > 0 ? config.relays : ['wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.primal.net']);
+                    
+                    const url = new URL(window.location.href);
+                    const [hashPath] = url.hash.substring(1).split('?');
+                    const targetRoom = config?.roomId || hashPath || 'bloom';
+                    const params = new URLSearchParams();
+                    
+                    if (activeRelays.length > 0) {
+                      const rString = activeRelays.map(r => r.replace('wss://', '').replace('ws://', '')).join(',');
                       params.set('r', rString);
-                      const actualHost = isHostUser ? peerId : (hostId || config?.hostId || '');
-                      if (actualHost) params.set('host', actualHost);
-                      inviteLink = `${url.origin}${url.pathname}#${hashPath || config.roomId}?${params.toString()}`;
                     }
-                  } catch (e) {}
-                  navigator.clipboard.writeText(inviteLink).then(() => {
+                    const actualHost = isHostUser ? peerId : (hostId || config?.hostId || '');
+                    if (actualHost) params.set('host', actualHost);
+                    const activePartyName = roomName && !roomName.startsWith('bloom-') ? roomName : (config?.roomName && !config.roomName.startsWith('bloom-') ? config.roomName : '');
+                    if (activePartyName) params.set('name', encodeURIComponent(activePartyName));
+                    
+                    inviteLink = `${url.origin}${url.pathname}#${targetRoom}?${params.toString()}`;
+                  } catch (e) {
+                    console.warn('[InviteLink] Error building link:', e);
+                  }
+                  
+                  const copied = await copyToClipboard(inviteLink);
+                  if (copied) {
                     window.dispatchEvent(new CustomEvent('bloom:notify', {
                       detail: { text: 'Invite link copied to clipboard', type: 'system', sender: 'System' }
                     }));
-                  }).catch(() => {});
+                  } else {
+                    window.dispatchEvent(new CustomEvent('bloom:notify', {
+                      detail: { text: 'Failed to copy invite link', type: 'system', sender: 'System' }
+                    }));
+                  }
                 }}
                 className="text-white/30 hover:text-[var(--color-primary)] transition-colors flex items-center justify-center p-1 rounded-sm hover:bg-white/10 focus:outline-none shrink-0"
               >
@@ -486,15 +528,11 @@ const Layout = ({ config, onLeave, onMinimize }) => {
       )}
 
       {/* Autoplay Blocked Overlay */}
-      {networkIsPlaying && !isPlaying && !isLoading && currentTrack && !overlayDismissed && (
+      {networkIsPlaying && !isPlaying && !isLoading && currentTrack && !overlayDismissed && !hasTrackEnded && (
         <div 
           className="fixed inset-0 bg-black/70 backdrop-blur-2xl z-[9999] flex flex-col items-center justify-center p-6 animate-in fade-in duration-300 cursor-pointer"
           onClick={() => {
             setOverlayDismissed(true);
-            // Synchronously call play on the raw audio element to satisfy iOS Safari autoplay policies
-            if (playerRef.current && playerRef.current.audio) {
-              playerRef.current.audio.play().catch(() => {});
-            }
             togglePlay(true);
           }}
         >

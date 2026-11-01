@@ -411,7 +411,9 @@ export class CustomAudioPlayer {
     }
 
     if (this.rejectActiveLoad) {
-      this.rejectActiveLoad(new Error('Load aborted by a new load call'));
+      const abortErr = new Error('Load aborted by a new load call');
+      abortErr.name = 'AbortError';
+      this.rejectActiveLoad(abortErr);
       this.rejectActiveLoad = null;
     }
 
