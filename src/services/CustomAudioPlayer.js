@@ -1,4 +1,4 @@
-/* eslint-disable no-empty, no-unused-vars */  
+/* eslint-disable no-empty */
 export class CustomAudioPlayer {
   constructor() {
     // ─── Single Audio element (plays to speakers AND feeds the analyser) ───
@@ -31,7 +31,7 @@ export class CustomAudioPlayer {
       filter.type = 'peaking';
       filter.frequency.value = 1000;
       filter.gain.value = 0;
-      filter.Q.value = 1.0; 
+      filter.Q.value = 1.0;
       return filter;
     });
 
@@ -39,54 +39,45 @@ export class CustomAudioPlayer {
     this.compressor.threshold.value = -24;
     this.compressor.knee.value = 30;
     this.compressor.ratio.value = 1;
-    // Professional Master Bus Settings: Slow attack preserves the kick drum punch, fast release keeps energy high
-    this.compressor.attack.value = 0.03;  // 30ms 
-    this.compressor.release.value = 0.1;  // 100ms
+    this.compressor.attack.value = 0.03;
+    this.compressor.release.value = 0.1;
 
     this.finalGain = this.audioContext.createGain();
     this.finalGain.gain.value = 1;
 
     // Connect DSP Chain
     this.sourceNode.connect(this.headroomGain);
-    
+
     let currentLastNode = this.headroomGain;
     for (const filter of this.eqBands) {
       currentLastNode.connect(filter);
       currentLastNode = filter;
     }
-    
+
     currentLastNode.connect(this.compressor);
     this.compressor.connect(this.finalGain);
-
     this.finalGain.connect(this.audioContext.destination);
-    
+
     // Connect to Visualizer
     this.finalGain.connect(this.analyser);
     this.analyser.connect(this.muteGain);
     this.muteGain.connect(this.audioContext.destination);
 
-
-    this.audioContext.addEventListener('statechange', () => {
-      console.log(`[DEBUG] AudioContext state changed to: ${this.audioContext.state}`);
-    });
-
     this.volume = 1;
     this.isPlaying = false;
     this.isAborted = false;
+    this._isTransitioning = false;
+    this._cleanupActiveLoad = null;
+    this.activeLoadId = null;
+    this.rejectActiveLoad = null;
+    this.currentObjectUrl = null;
+    this._notiBuffer = null;
+    this._corsWarned = false;
 
-    this.watchdogInterval = null;
-    this.lastTime = -1;
-    this.stallCount = 0;
-    
-
-    // Centralized Visualizer Engine
+    // Centralized Visualizer & Time Engines
     this.visualizers = [];
     this.visualizerFrameId = null;
-    // Centralized Time Engine
     this.timeListeners = [];
-
-    // Track active load rejection
-    this.rejectActiveLoad = null;
 
     // Callbacks
     this.onDurationChange = null;
@@ -95,21 +86,14 @@ export class CustomAudioPlayer {
     this.onBuffering = null;
     this.onPlayStateChange = null;
 
-    // ─── Events ───
-    let lastTimeUpdate = performance.now();
-    let lastAudioTime = 0;
+    this._bindAudioEvents();
+  }
 
+  _bindAudioEvents() {
     this.audio.addEventListener('timeupdate', () => {
-      const now = performance.now();
-      // Auto-recover AudioContext if suspended
-      if (this.isPlaying && this.audioContext && this.audioContext.state === 'suspended') {
+      if (this.isPlaying && this.audioContext && this.audioContext.state !== 'running') {
         this.audioContext.resume().catch(() => {});
       }
-      
-      lastTimeUpdate = now;
-      lastAudioTime = this.audio.currentTime;
-
-      // Dispatch single read to all subscribers
       for (const callback of [...this.timeListeners]) {
         try {
           callback(this.audio.currentTime);
@@ -124,56 +108,60 @@ export class CustomAudioPlayer {
     });
 
     this.audio.addEventListener('ended', () => {
+      this._isTransitioning = false;
+      this.isPlaying = false;
+      this._stopVisualizerLoop();
       if (this.onEnded) this.onEnded();
     });
 
-    this.audio.addEventListener('error', (e) => {
+    this.audio.addEventListener('error', () => {
+      // Ignore errors triggered while resetting src in stop()/destroy() or superseded loads
+      if (this.isAborted || !this.audio.getAttribute('src')) return;
       const error = this.audio.error;
-      const msg = error ? `Error ${error.code}: ${error.message}` : 'Unknown audio error';
+      const msg = error ? `Error ${error.code}: ${error.message || 'Audio stream error'}` : 'Unknown audio error';
       console.error('[AudioPlayer] Native error:', msg);
-      // We don't trigger onEnded here to avoid infinite skip loops on broken URLs
-      if (this.onError) this.onError(new Error(msg));
-    });
-
-    this.audio.addEventListener('waiting', () => {
-      console.log(`[DEBUG] 'waiting' event fired - stream is buffering. Current time: ${this.audio.currentTime}`);
-      if (this.onBuffering) this.onBuffering(true);
-    });
-
-    this.audio.addEventListener('stalled', () => {
-      console.warn(`[DEBUG] 'stalled' event fired - network is not sending data.`);
-    });
-
-    this.audio.addEventListener('suspend', () => {
-      console.log(`[DEBUG] 'suspend' event fired - browser stopped fetching (buffer full).`);
-    });
-
-    this.audio.addEventListener('progress', () => {
-      if (this.audio.buffered.length > 0) {
-        const bufferedEnd = this.audio.buffered.end(this.audio.buffered.length - 1);
-        // console.log(`[DEBUG] 'progress' - Buffer end at: ${bufferedEnd.toFixed(2)}s`);
+      // Only fire onError if not already handled by an active load() promise
+      if (!this.rejectActiveLoad && this.onError) {
+        this._isTransitioning = false;
+        this.onError(new Error(msg));
       }
     });
 
+    this.audio.addEventListener('waiting', () => {
+      if (this.onBuffering) this.onBuffering(true);
+    });
+
     this.audio.addEventListener('playing', () => {
-      console.log(`[DEBUG] 'playing' event fired - buffer recovered. Current time: ${this.audio.currentTime}`);
+      this._isTransitioning = false;
       if (this.onBuffering) this.onBuffering(false);
     });
 
     this.audio.addEventListener('play', () => {
+      this._isTransitioning = false;
       this.isPlaying = true;
       if (this.onPlayStateChange) this.onPlayStateChange(true);
-      if (this.audioContext.state === 'suspended') {
-        this.audioContext.resume();
-      }
+      this.resumeContext();
       this._startVisualizerLoop();
     });
 
     this.audio.addEventListener('pause', () => {
       this.isPlaying = false;
-      if (this.onPlayStateChange) this.onPlayStateChange(false);
       this._stopVisualizerLoop();
+      // Do not falsely report a pause state while swapping track src during autoPlay transition
+      if (this._isTransitioning) return;
+      if (this.onPlayStateChange) this.onPlayStateChange(false);
     });
+  }
+
+  resumeContext() {
+    if (this.audioContext && this.audioContext.state !== 'running' && this.audioContext.state !== 'closed') {
+      return this.audioContext.resume().catch(() => {});
+    }
+    return Promise.resolve();
+  }
+
+  isContextSuspended() {
+    return Boolean(this.audioContext && this.audioContext.state !== 'running' && this.audioContext.state !== 'closed');
   }
 
   addVisualizer(callback) {
@@ -200,15 +188,13 @@ export class CustomAudioPlayer {
 
   _startVisualizerLoop() {
     if (this.visualizerFrameId || !this.isPlaying || this.visualizers.length === 0) return;
-    
-    const fps = 30; // Hard cap at 30fps to prevent mobile CPU thermal throttling
+
+    const fps = 30;
     const frameInterval = 1000 / fps;
-    
     this.visualizerLastTime = performance.now();
 
     const loop = (time) => {
       this.visualizerFrameId = requestAnimationFrame(loop);
-      
       if (!time) time = performance.now();
 
       const elapsed = time - this.visualizerLastTime;
@@ -217,8 +203,7 @@ export class CustomAudioPlayer {
 
       if (!this.analyser) return;
       this.analyser.getByteFrequencyData(this.frequencyDataArray);
-      
-      // Dispatch single read to all subscribers
+
       for (const callback of [...this.visualizers]) {
         try {
           callback(this.frequencyDataArray);
@@ -238,11 +223,9 @@ export class CustomAudioPlayer {
   getFrequencyData() {
     if (!this.analyser) return new Uint8Array(0);
     this.analyser.getByteFrequencyData(this.frequencyDataArray);
-    
-    // Debugging: Check if graph is bypassed (CORS issue)
+
     if (this.isPlaying && this.audioContext.state === 'running') {
       let isDead = true;
-      // Only check the first few bins which should definitely have energy if music is playing
       for (let i = 0; i < 20; i++) {
         if (this.frequencyDataArray[i] > 0) {
           isDead = false;
@@ -250,80 +233,73 @@ export class CustomAudioPlayer {
         }
       }
       if (isDead && !this._corsWarned) {
-        console.error("[DEBUG-AUDIO] 🚨 CRITICAL ERROR 🚨: The Web Audio Engine is receiving NO DATA (all zeros). Your browser is playing the music directly to the speakers but BYPASSING the Equalizer entirely because of a CORS security restriction on the audio stream URL. The EQ cannot work until the stream URL provides an 'Access-Control-Allow-Origin: *' header.");
+        console.error("[DEBUG-AUDIO] Web Audio Engine receiving all zeros (possible CORS bypass on stream URL).");
         this._corsWarned = true;
       } else if (!isDead && this._corsWarned) {
-        console.log("[DEBUG-AUDIO] Audio data is flowing through the DSP chain successfully.");
-        this._corsWarned = false; // reset if it recovers
+        this._corsWarned = false;
       }
     }
-    
+
     return this.frequencyDataArray;
   }
 
   setSoundEngineMode(mode) {
     this.soundMode = mode;
     const now = this.audioContext.currentTime;
-    console.log(`[SoundEngine] Switching mode to: ${mode} at context time: ${now}`);
-    
-    
-    // Smooth transition time
-    const t = 0.5; 
+    const rampEnd = now + 0.04;
 
-    // Helper to instantly set value to avoid any browser AudioContext scheduling bugs
     const setVal = (param, val) => {
-      // Set instantly instead of using setTargetAtTime
-      param.value = val;
+      try {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(param.value, now);
+        param.linearRampToValueAtTime(val, rampEnd);
+      } catch (e) {
+        param.value = val;
+      }
     };
 
-    switch (mode) {
-      case 'off':
-        // TRUE BYPASS
-        setVal(this.headroomGain.gain, 1.0);
-        this.eqBands.forEach(band => {
+    const applyBands = (config) => {
+      this.eqBands.forEach((band, i) => {
+        if (i < config.length) {
+          band.type = config[i].type;
+          setVal(band.frequency, config[i].f);
+          setVal(band.gain, config[i].gain);
+          setVal(band.Q, config[i].Q);
+        } else {
           band.type = 'peaking';
           setVal(band.frequency, 1000);
           setVal(band.gain, 0);
           setVal(band.Q, 1.0);
-        });
+        }
+      });
+    };
+
+    switch (mode) {
+      case 'off':
+        setVal(this.headroomGain.gain, 1.0);
+        applyBands([]);
         setVal(this.compressor.threshold, -24);
         setVal(this.compressor.ratio, 1.0);
         setVal(this.compressor.attack, 0.03);
         setVal(this.compressor.release, 0.1);
         break;
 
-      case 'natural': {
-        // Profile 1: Natural (Studio Reference) - Oratory1990 Optimum HiFi
+      case 'natural':
         setVal(this.headroomGain.gain, 0.708); // -3.0 dB
-        const natConfig = [
+        applyBands([
           { type: 'lowshelf', f: 105, gain: 1.5, Q: 0.71 },
           { type: 'peaking', f: 2000, gain: 1.0, Q: 1.41 },
-          { type: 'highshelf', f: 10000, gain: 1.5, Q: 0.71 }
-        ];
-        this.eqBands.forEach((band, i) => {
-          if (i < natConfig.length) {
-            band.type = natConfig[i].type;
-            setVal(band.frequency, natConfig[i].f);
-            setVal(band.gain, natConfig[i].gain);
-            setVal(band.Q, natConfig[i].Q);
-          } else {
-            band.type = 'peaking';
-            setVal(band.frequency, 1000);
-            setVal(band.gain, 0);
-            setVal(band.Q, 1.0);
-          }
-        });
+          { type: 'highshelf', f: 10000, gain: 1.5, Q: 0.71 },
+        ]);
         setVal(this.compressor.threshold, -24);
         setVal(this.compressor.ratio, 1.0);
         setVal(this.compressor.attack, 0.03);
         setVal(this.compressor.release, 0.1);
         break;
-      }
 
-      case 'enhanced': {
-        // Profile 2: Enhanced (Pristine Studio Separation) - Oratory1990 DT990 Mix Target
+      case 'enhanced':
         setVal(this.headroomGain.gain, 0.543); // -5.3 dB
-        const enhConfig = [
+        applyBands([
           { type: 'peaking', f: 63, gain: -3.8, Q: 0.70 },
           { type: 'lowshelf', f: 105, gain: 5.5, Q: 0.67 },
           { type: 'peaking', f: 160, gain: -2.6, Q: 0.80 },
@@ -333,56 +309,26 @@ export class CustomAudioPlayer {
           { type: 'peaking', f: 2900, gain: -1.5, Q: 3.00 },
           { type: 'peaking', f: 5950, gain: -6.4, Q: 3.50 },
           { type: 'peaking', f: 8300, gain: -6.5, Q: 7.00 },
-          { type: 'highshelf', f: 11000, gain: -6.0, Q: 0.67 }
-        ];
-        this.eqBands.forEach((band, i) => {
-          if (i < enhConfig.length) {
-            band.type = enhConfig[i].type;
-            setVal(band.frequency, enhConfig[i].f);
-            setVal(band.gain, enhConfig[i].gain);
-            setVal(band.Q, enhConfig[i].Q);
-          } else {
-            band.type = 'peaking';
-            setVal(band.frequency, 1000);
-            setVal(band.gain, 0);
-            setVal(band.Q, 1.0);
-          }
-        });
+          { type: 'highshelf', f: 11000, gain: -6.0, Q: 0.67 },
+        ]);
         setVal(this.compressor.threshold, -24);
-        setVal(this.compressor.ratio, 1.0); 
+        setVal(this.compressor.ratio, 1.0);
         setVal(this.compressor.attack, 0.03);
         setVal(this.compressor.release, 0.1);
         break;
-      }
 
-      case 'bassboosted': {
-        // Profile 3: Bass Boosted (Professional Basshead) - AutoEQ Sub-Bass Target
-        setVal(this.headroomGain.gain, 0.251); // -12.0 dB
-        const bassConfig = [
-          { type: 'lowshelf', f: 40, gain: 12.0, Q: 1.00 },
-          { type: 'lowshelf', f: 75, gain: 8.0, Q: 1.00 }
-        ];
-        this.eqBands.forEach((band, i) => {
-          if (i < bassConfig.length) {
-            band.type = bassConfig[i].type;
-            setVal(band.frequency, bassConfig[i].f);
-            setVal(band.gain, bassConfig[i].gain);
-            setVal(band.Q, bassConfig[i].Q);
-          } else {
-            band.type = 'peaking';
-            setVal(band.frequency, 1000);
-            setVal(band.gain, 0);
-            setVal(band.Q, 1.0);
-          }
-        });
-        // Limit extreme low frequency peaks to protect output
-        setVal(this.compressor.threshold, -2);
-        setVal(this.compressor.ratio, 20.0);
-        setVal(this.compressor.attack, 0.005);
-        setVal(this.compressor.release, 0.05);
+      case 'bassboosted':
+        setVal(this.headroomGain.gain, 0.282); // -11.0 dB headroom to prevent clipping
+        applyBands([
+          { type: 'lowshelf', f: 45, gain: 8.5, Q: 0.9 },
+          { type: 'lowshelf', f: 90, gain: 4.5, Q: 0.9 },
+        ]);
+        setVal(this.compressor.threshold, -6);
+        setVal(this.compressor.ratio, 6.0);
+        setVal(this.compressor.attack, 0.01);
+        setVal(this.compressor.release, 0.08);
         break;
-      }
-        
+
       default:
         break;
     }
@@ -395,14 +341,25 @@ export class CustomAudioPlayer {
     }
   }
 
-
-
   getCurrentTime() {
     return this.audio ? this.audio.currentTime : 0;
   }
 
+  _abortPendingLoad() {
+    if (this._cleanupActiveLoad) {
+      try { this._cleanupActiveLoad(); } catch (e) {}
+      this._cleanupActiveLoad = null;
+    }
+    if (this.rejectActiveLoad) {
+      const abortErr = new Error('Load aborted by a new load call');
+      abortErr.name = 'AbortError';
+      const rejectFn = this.rejectActiveLoad;
+      this.rejectActiveLoad = null;
+      rejectFn(abortErr);
+    }
+  }
+
   load(manifestUrl, autoPlay = false, startTime = 0) {
-    console.log(`[AudioPlayer] load called with URL: ${manifestUrl}, startTime: ${startTime}, autoPlay: ${autoPlay}`);
     this.isAborted = false;
 
     if (this.currentObjectUrl) {
@@ -410,79 +367,99 @@ export class CustomAudioPlayer {
       this.currentObjectUrl = null;
     }
 
-    if (this.rejectActiveLoad) {
-      const abortErr = new Error('Load aborted by a new load call');
-      abortErr.name = 'AbortError';
-      this.rejectActiveLoad(abortErr);
-      this.rejectActiveLoad = null;
-    }
+    // Properly tear down any prior load's listeners & timers BEFORE starting the new load
+    this._abortPendingLoad();
 
     const currentLoadId = Symbol();
     this.activeLoadId = currentLoadId;
+    this._isTransitioning = Boolean(autoPlay);
 
     return new Promise((resolve, reject) => {
       this.rejectActiveLoad = reject;
-      this.audio.src = manifestUrl;
-      
-      if (autoPlay) {
-        // Unlock audio element synchronously during user gesture!
-        this.audio.play().catch(e => {
-          if (e.name !== 'AbortError') {
-            console.warn('[AudioPlayer] Unlock play failed (expected if blocked):', e);
-          }
-        });
+
+      let timeoutId = null;
+      const shouldMuteDuringSeek = Boolean(autoPlay && startTime > 0.5);
+      if (shouldMuteDuringSeek) {
+        this.audio.muted = true;
+      } else {
+        this.audio.muted = false;
       }
-      
-      let timeoutId;
+
+      const restoreMute = () => {
+        if (this.audio) {
+          this.audio.muted = false;
+        }
+      };
 
       const cleanup = () => {
         clearTimeout(timeoutId);
         this.audio.removeEventListener('loadedmetadata', onLoadedMetadata);
         this.audio.removeEventListener('canplay', onCanPlay);
         this.audio.removeEventListener('error', onError);
-      };
-
-      const onLoadedMetadata = () => {
-        if (startTime > 0 && !isNaN(this.audio.duration) && startTime < this.audio.duration) {
-          try {
-            this.audio.currentTime = startTime;
-          } catch (e) {}
+        restoreMute();
+        if (this._cleanupActiveLoad === cleanup) {
+          this._cleanupActiveLoad = null;
         }
       };
+      this._cleanupActiveLoad = cleanup;
 
-      const onCanPlay = () => {
-        cleanup();
-        if (this.activeLoadId !== currentLoadId) return;
-        this.rejectActiveLoad = null;
+      const applyStartTime = () => {
         if (startTime > 0 && !isNaN(this.audio.duration) && startTime < this.audio.duration) {
           try {
             if (Math.abs(this.audio.currentTime - startTime) > 0.5) {
               this.audio.currentTime = startTime;
             }
-          } catch (e) {
-            console.warn('[AudioPlayer] Failed to set startTime in onCanPlay:', e);
-          }
+          } catch (e) {}
         }
+      };
+
+      const onLoadedMetadata = () => {
+        if (this.activeLoadId !== currentLoadId) return;
+        applyStartTime();
+      };
+
+      const onCanPlay = () => {
+        if (this.activeLoadId !== currentLoadId) return;
+        applyStartTime();
+        cleanup();
+        this.rejectActiveLoad = null;
+        this._isTransitioning = false;
         resolve();
       };
 
       const onError = () => {
-        cleanup();
         if (this.activeLoadId !== currentLoadId) return;
+        cleanup();
         this.rejectActiveLoad = null;
+        this._isTransitioning = false;
         const err = this.audio.error;
-        reject(new Error(err ? `Error ${err.code}: ${err.message}` : 'Failed to load audio stream'));
+        reject(new Error(err ? `Error ${err.code}: ${err.message || 'Failed to load audio stream'}` : 'Failed to load audio stream'));
       };
 
       this.audio.addEventListener('loadedmetadata', onLoadedMetadata);
       this.audio.addEventListener('canplay', onCanPlay);
       this.audio.addEventListener('error', onError);
 
-      // Protect against infinite hangs if the network drops but browser doesn't fire error
+      this.audio.src = manifestUrl;
+
+      if (autoPlay) {
+        // Unlock audio element synchronously during user gesture
+        this.resumeContext();
+        const unlockPromise = this.audio.play();
+        if (unlockPromise && typeof unlockPromise.catch === 'function') {
+          unlockPromise.catch((e) => {
+            if (e.name !== 'AbortError' && this.activeLoadId === currentLoadId) {
+              console.warn('[AudioPlayer] Unlock play deferred/blocked:', e.name || e.message);
+            }
+          });
+        }
+      }
+
       timeoutId = setTimeout(() => {
         if (this.activeLoadId === currentLoadId) {
           cleanup();
           this.rejectActiveLoad = null;
+          this._isTransitioning = false;
           reject(new Error('Audio stream buffering timed out after 30 seconds'));
         }
       }, 30000);
@@ -491,19 +468,19 @@ export class CustomAudioPlayer {
 
   play() {
     if (this.isAborted) return Promise.resolve();
-    if (this.audio && !this.audio.paused) return Promise.resolve();
-    
-    // Fire off audioContext.resume() without awaiting it to avoid breaking the synchronous user gesture chain
-    if (this.audioContext && this.audioContext.state === 'suspended') {
-      this.audioContext.resume().catch(e => console.warn('[AudioPlayer] Failed to resume AudioContext:', e));
+
+    // Always ensure AudioContext is running (even if audio element is already unpaused)
+    this.resumeContext();
+
+    if (this.audio && !this.audio.paused) {
+      return Promise.resolve();
     }
 
-    // Call audio.play() synchronously in the call stack
     const playPromise = this.audio.play();
     if (playPromise !== undefined) {
       return playPromise.catch(e => {
         if (e.name !== 'AbortError') {
-          console.error('[AudioPlayer] play error:', e);
+          this._isTransitioning = false;
           this.pause();
           if (this.onError) this.onError(e);
         }
@@ -514,15 +491,21 @@ export class CustomAudioPlayer {
   }
 
   pause() {
+    this._isTransitioning = false;
     if (this.audio) {
       this.audio.pause();
     }
   }
 
   stop() {
+    this.activeLoadId = null;
+    this._isTransitioning = false;
     this.isPlaying = false;
-    this.pause();
+    this._stopVisualizerLoop();
+    this._abortPendingLoad();
+
     if (this.audio) {
+      this.audio.muted = false;
       this.audio.pause();
       this.audio.removeAttribute('src');
       this.audio.currentTime = 0;
@@ -535,15 +518,18 @@ export class CustomAudioPlayer {
   }
 
   seek(time) {
-    if (this.audio) {
-      this.audio.currentTime = time;
+    if (this.audio && !isNaN(time) && isFinite(time)) {
+      try {
+        const clamped = Math.max(0, time);
+        this.audio.currentTime = clamped;
+      } catch (e) {}
     }
   }
 
   async playNotification(url = '/assets/noti.mp3') {
     if (!this.audioContext || this.isAborted) return;
     try {
-      if (this.audioContext.state === 'suspended') {
+      if (this.audioContext.state !== 'running') {
         await this.audioContext.resume().catch(() => {});
       }
       if (!this._notiBuffer) {
@@ -558,17 +544,21 @@ export class CustomAudioPlayer {
       source.connect(gainNode);
       gainNode.connect(this.audioContext.destination);
       source.start(0);
-    } catch (e) {
-      // Ignore notification audio failures
-    }
+    } catch (e) {}
   }
 
   destroy() {
     this.isAborted = true;
+    this.activeLoadId = null;
+    this._isTransitioning = false;
     this._stopVisualizerLoop();
     this.visualizers = [];
+    this.timeListeners = [];
+    this._abortPendingLoad();
     this.pause();
+
     if (this.audio) {
+      this.audio.muted = false;
       this.audio.removeAttribute('src');
       this.audio.load();
     }

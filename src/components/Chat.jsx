@@ -66,6 +66,11 @@ const Chat = () => {
     return localStorage.getItem('bloom_chat_sound') !== 'false';
   });
   const soundEnabledRef = useRef(soundEnabled);
+  const peerRolesRef = useRef(peerRoles);
+
+  useEffect(() => {
+    peerRolesRef.current = peerRoles;
+  }, [peerRoles]);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -150,18 +155,19 @@ const Chat = () => {
       return;
     }
 
-    const key = `${msg.sender}|${msg.timestamp}|${msg.type}|${msg.text || msg.image || ''}`;
+    const key = msg.id || `${msg.sender}|${msg.timestamp}|${msg.type}|${msg.text || msg.image || ''}`;
     if (seenHashesRef.current.has(key)) return;
     seenHashesRef.current.add(key);
     setMessages((prev) => [...prev, msg]);
 
     if (isNewRemote && msg.type !== 'system' && soundEnabledRef.current) {
       // Host shouldn't hear the notification sound
-      if (peerRoles && peerId && peerRoles[peerId] === 'owner') return;
+      const currentRoles = peerRolesRef.current;
+      if (currentRoles && peerId && currentRoles[peerId] === 'owner') return;
 
       playNotification?.('/assets/noti.mp3');
     }
-  }, [peerId, peerRoles, roomId, playNotification]);
+  }, [peerId, roomId, playNotification]);
 
   useEffect(() => {
     if (!chatDb || typeof chatDb.all !== 'function') return;
@@ -226,7 +232,7 @@ const Chat = () => {
         });
 
         cleanMsgs.forEach((m) => {
-          const key = `${m.sender}|${m.timestamp}|${m.type}|${m.text || m.image || ''}`;
+          const key = m.id || `${m.sender}|${m.timestamp}|${m.type}|${m.text || m.image || ''}`;
           seenHashesRef.current.add(key);
         });
 
@@ -240,7 +246,8 @@ const Chat = () => {
 
     const handleUpdate = (entry) => {
       const msg = entry?.payload?.value || entry?.value || entry;
-      if (msg) addMessage(msg, msg.peerId !== peerId);
+      const isHistorical = Boolean(entry?.payload?.isHistorical);
+      if (msg) addMessage(msg, !isHistorical && msg.peerId !== peerId);
     };
 
     if (chatDb.events?.on) {
@@ -324,6 +331,7 @@ const Chat = () => {
     if (!input.trim() || !chatDb) return;
 
     const msg = {
+      id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       text: input,
       sender: localStorage.getItem('bloom_name') || 'Anonymous',
       timestamp: Date.now(),
@@ -344,6 +352,7 @@ const Chat = () => {
   const handleSendGif = async (gifUrl) => {
     if (!chatDb) return;
     const msg = {
+      id: `gif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       text: '',
       image: gifUrl,
       sender: localStorage.getItem('bloom_name') || 'Anonymous',
@@ -629,12 +638,12 @@ const Chat = () => {
           return;
         }
 
-        // 2. Check 50% party agreement
+        // 2. Check 50% party agreement among currently connected peers
         const activePeers = peers && peers.length > 0 ? peers : (peerId ? [peerId] : []);
         if (activePeers.length > 0) {
           const totalPeers = activePeers.length;
-          const agreeCount = Object.keys(votes).filter(
-            (voterId) => votes[voterId] === 'agree'
+          const agreeCount = activePeers.filter(
+            (pid) => votes[pid] === 'agree'
           ).length;
 
           if (agreeCount / totalPeers >= 0.5) {
@@ -759,9 +768,10 @@ const Chat = () => {
                       <span>Rejected by Host</span>
                     </div>
                   ) : (() => {
-                    const agreeCount = Object.values(msg.votes || {}).filter((v) => v === 'agree').length;
-                    const disagreeCount = Object.values(msg.votes || {}).filter((v) => v === 'disagree').length;
-                    const totalPeers = peers && peers.length > 0 ? peers.length : 1;
+                    const activeSet = new Set(peers && peers.length > 0 ? peers : (peerId ? [peerId] : []));
+                    const agreeCount = Object.entries(msg.votes || {}).filter(([pid, v]) => activeSet.has(pid) && v === 'agree').length;
+                    const disagreeCount = Object.entries(msg.votes || {}).filter(([pid, v]) => activeSet.has(pid) && v === 'disagree').length;
+                    const totalPeers = activeSet.size > 0 ? activeSet.size : 1;
                     const neededVotes = Math.ceil(totalPeers * 0.5);
                     const progressPct = Math.min(100, Math.round((agreeCount / totalPeers) * 100));
                     return (

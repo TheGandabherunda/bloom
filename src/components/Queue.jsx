@@ -537,7 +537,7 @@ const Queue = () => {
         ) : (
           queue.map((track, idx) => (
             <QueueItem 
-              key={track.id + idx}
+              key={track.id || idx}
               track={track}
               idx={idx}
               queueLength={queue.length}

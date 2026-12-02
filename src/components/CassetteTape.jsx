@@ -155,7 +155,7 @@ const CassetteTape = ({ thumbnail, isPlaying, isExpanded, playerRef }) => {
           }}
         >
           <img 
-            src={thumbnail.replace('w120-h120', 'w1080-h1080').replace('hqdefault', 'maxresdefault')}
+            src={(thumbnail || '/assets/Bloom.svg').replace('w120-h120', 'w1080-h1080').replace('hqdefault', 'maxresdefault')}
             alt="Cassette Label"
             className="absolute inset-0 w-full h-full object-cover object-top"
           />

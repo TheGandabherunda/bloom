@@ -89,7 +89,16 @@ const Layout = ({ config, onLeave, onMinimize }) => {
   useEffect(() => {
     const actualHost = isHostUser ? peerId : (hostId || config?.hostId);
     if (actualHost && config?.roomId) {
-      window.location.hash = `${config.roomId}?host=${actualHost}`;
+      const existingQuery = window.location.hash.split('?')[1] || '';
+      const params = new URLSearchParams(existingQuery);
+      params.set('host', actualHost);
+      if (config?.invitedRelays?.length > 0 && !params.has('r')) {
+        params.set('r', config.invitedRelays.map(r => r.replace('wss://', '').replace('ws://', '')).join(','));
+      }
+      const nextHash = `#${config.roomId}?${params.toString()}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, '', nextHash);
+      }
     }
   }, [config, peerId, isHostUser, hostId]);
 
@@ -281,7 +290,7 @@ const Layout = ({ config, onLeave, onMinimize }) => {
                     const actualHost = isHostUser ? peerId : (hostId || config?.hostId || '');
                     if (actualHost) params.set('host', actualHost);
                     const activePartyName = roomName && !roomName.startsWith('bloom-') ? roomName : (config?.roomName && !config.roomName.startsWith('bloom-') ? config.roomName : '');
-                    if (activePartyName) params.set('name', encodeURIComponent(activePartyName));
+                    if (activePartyName) params.set('name', activePartyName);
                     
                     inviteLink = `${url.origin}${url.pathname}#${targetRoom}?${params.toString()}`;
                   } catch (e) {
@@ -335,7 +344,7 @@ const Layout = ({ config, onLeave, onMinimize }) => {
 
             <div className="flex items-center justify-end min-w-[120px]">
               <button
-                title={config.isHost ? "End Party" : "Leave Party"}
+                title={isHostUser ? "End Party" : "Leave Party"}
                 onClick={() => setShowEndConfirm(true)}
                 className="text-white/30 hover:text-red-500 transition-colors flex items-center justify-center"
               >
@@ -488,9 +497,9 @@ const Layout = ({ config, onLeave, onMinimize }) => {
             </button>
 
             <div className="mt-2 mb-8 text-center px-4">
-              <h3 className="text-3xl text-white font-serif" style={{ fontFamily: '"Gloock", serif', fontWeight: 400 }}>{config.isHost ? 'End Party?' : 'Leave Party?'}</h3>
+              <h3 className="text-3xl text-white font-serif" style={{ fontFamily: '"Gloock", serif', fontWeight: 400 }}>{isHostUser ? 'End Party?' : 'Leave Party?'}</h3>
               <p className="text-white/40 text-sm mt-3 leading-relaxed">
-                Are you sure you want to {config.isHost ? 'end' : 'leave'} the <strong className="text-white/80">{roomName}</strong> party?
+                Are you sure you want to {isHostUser ? 'end' : 'leave'} the <strong className="text-white/80">{roomName}</strong> party?
               </p>
             </div>
 
@@ -506,7 +515,7 @@ const Layout = ({ config, onLeave, onMinimize }) => {
                   setShowEndConfirm(false);
                   stopPlayback();
                   window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
-                  if (config.isHost) {
+                  if (isHostUser) {
                     await deleteRoom();
                   }
                   await stopP2P();
@@ -514,7 +523,7 @@ const Layout = ({ config, onLeave, onMinimize }) => {
                 }}
                 className="flex items-center justify-center p-4 bg-red-500 hover:bg-red-600 text-white font-bold rounded-full transition-colors h-[48px]"
               >
-                {config.isHost ? 'End Party' : 'Leave'}
+                {isHostUser ? 'End Party' : 'Leave'}
               </button>
             </div>
           </div>
@@ -528,7 +537,7 @@ const Layout = ({ config, onLeave, onMinimize }) => {
       )}
 
       {/* Autoplay Blocked Overlay */}
-      {networkIsPlaying && !isPlaying && !isLoading && currentTrack && !overlayDismissed && !hasTrackEnded && (
+      {(error === 'autoplay-interact-blocked' || (networkIsPlaying && !isPlaying && !isLoading && currentTrack && !overlayDismissed && !hasTrackEnded)) && (
         <div 
           className="fixed inset-0 bg-black/70 backdrop-blur-2xl z-[9999] flex flex-col items-center justify-center p-6 animate-in fade-in duration-300 cursor-pointer"
           onClick={() => {

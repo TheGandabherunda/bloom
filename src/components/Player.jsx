@@ -359,6 +359,7 @@ const Player = ({ activeMobileView }) => {
   const handleExpandedClick = (e) => {
     e.stopPropagation();
     if (typeof window !== 'undefined' && window.innerWidth < 1024) return; // Disable tap-to-pause on mobile
+    if (!canControl) return;
     togglePlay();
     setShowPlayAnim(!isPlaying ? 'play_arrow' : 'pause');
     if (animTimeout.current) clearTimeout(animTimeout.current);

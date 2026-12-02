@@ -84,6 +84,13 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
     }
   };
 
+  const isHostRef = useRef(isHost);
+  const peerIdRef = useRef(peerId);
+  const peerRolesRef = useRef(peerRoles);
+  useEffect(() => { isHostRef.current = isHost; }, [isHost]);
+  useEffect(() => { peerIdRef.current = peerId; }, [peerId]);
+  useEffect(() => { peerRolesRef.current = peerRoles; }, [peerRoles]);
+
   useEffect(() => {
     let isMounted = true;
 
@@ -120,10 +127,10 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
         
         if (!isMounted) return;
 
+        const canSync = isHostRef.current || peerRolesRef.current?.[peerIdRef.current] === 'owner' || peerRolesRef.current?.[peerIdRef.current] === 'admin';
         if (data && data.lyrics) {
           applyLyrics(data.lyrics, data.isSynced);
           // If authorized, persist to room stateDb so all other peers receive identical lyrics
-          const canSync = isHost || peerRoles?.[peerId] === 'owner' || peerRoles?.[peerId] === 'admin';
           if (canSync && stateDb) {
             stateDb.put('currentLyrics', {
               trackId: currentTrack.id,
@@ -133,7 +140,6 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
           }
         } else {
           setError(true);
-          const canSync = isHost || peerRoles?.[peerId] === 'owner' || peerRoles?.[peerId] === 'admin';
           if (canSync && stateDb) {
             stateDb.put('currentLyrics', {
               trackId: currentTrack.id,
@@ -155,7 +161,7 @@ const Lyrics = React.memo(({ currentTrack, playerRef }) => {
     return () => {
       isMounted = false;
     };
-  }, [currentTrack?.id, stateDb, isHost, peerId, peerRoles]);
+  }, [currentTrack?.id, stateDb]);
 
   // Listen for real-time room lyrics updates (e.g. broadcast from Host)
   useEffect(() => {

@@ -170,14 +170,28 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
             const statusTag = event.tags.find(t => t[0] === 'status');
             const titleTag = event.tags.find(t => t[0] === 'title');
             
-            if (!dTag || !dTag[1].startsWith('bloom-') || statusTag?.[1] !== 'live') {
+            if (!dTag || !dTag[1].startsWith('bloom-')) {
               return;
             }
-            
+
             let parsedContent = {};
             try { parsedContent = JSON.parse(event.content); } catch(e) {}
 
             const roomId = parsedContent.roomId || dTag[1];
+
+            if (statusTag?.[1] === 'ended') {
+              setRooms(prev => {
+                if (!(roomId in prev)) return prev;
+                const next = { ...prev };
+                delete next[roomId];
+                return next;
+              });
+              return;
+            }
+
+            if (statusTag?.[1] !== 'live') {
+              return;
+            }
             const activePeers = parsedContent.activePeers || (parsedContent.activePeerIds ? parsedContent.activePeerIds.length : 1);
             const beaconRoomName = parsedContent.roomName || (titleTag ? titleTag[1].replace('Bloom Room: ', '') : null);
             const finalBeaconRoomName = beaconRoomName && !beaconRoomName.startsWith('bloom-') ? beaconRoomName : 'Bloom Party';
@@ -226,8 +240,25 @@ const Lobby = ({ onJoin, onCreateRoom, displayName, onRestore, minimizedConfig }
   };
   initLobby();
 
+  const pruneTimer = setInterval(() => {
+    const cutoff = Math.floor(Date.now() / 1000) - 300;
+    setRooms(prev => {
+      let changed = false;
+      const next = {};
+      for (const [id, r] of Object.entries(prev)) {
+        if (r.timestamp >= cutoff) {
+          next[id] = r;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, 30000);
+
   return () => {
     isCancelled = true;
+    clearInterval(pruneTimer);
     console.log('[Lobby] Component unmounting, closing subscription.');
     if (sub && sub.close) sub.close();
   };

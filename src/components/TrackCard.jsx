@@ -66,9 +66,10 @@ const TrackCard = React.memo(({ track, onClick, addToQueue }) => {
               }}
               onClick={async (e) => {
                 e.stopPropagation();
-                addToQueue(track);
+                const added = addToQueue(track);
+                if (!added) return;
                 const userName = peerNames?.[peerId] || localStorage.getItem('bloom_name') || 'Someone';
-                const systemMsg = { text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
+                const systemMsg = { id: `sys-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
                 window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: systemMsg }));
                 if (chatDb) {
                   try { await chatDb.add(systemMsg); } catch(err) { /* ignore */ }
@@ -119,9 +120,10 @@ const TrackCard = React.memo(({ track, onClick, addToQueue }) => {
               className="text-white/50 hover:text-white transition-colors px-2 py-1.5 rounded-full active:bg-white/10 flex items-center justify-center gap-1"
               onClick={async (e) => {
                 e.stopPropagation();
-                addToQueue(track);
+                const added = addToQueue(track);
+                if (!added) return;
                 const userName = peerNames?.[peerId] || localStorage.getItem('bloom_name') || 'Someone';
-                const systemMsg = { text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
+                const systemMsg = { id: `sys-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: `${userName} added "${track.title}" to the queue.`, type: 'system', sender: 'System', timestamp: Date.now() };
                 window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: systemMsg }));
                 if (chatDb) {
                   try { await chatDb.add(systemMsg); } catch(err) { /* ignore */ }

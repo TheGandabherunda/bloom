@@ -88,8 +88,16 @@ const NotificationStrip = () => {
       if (peerId && msg.peerId === peerId && !isSystem && !isProgress) return;
 
       // Ignore standard "is now playing" spam to avoid annoyance when users change songs
-      if (isSystem && msg.text && (msg.text.toLowerCase().includes('playing') || msg.text.toLowerCase().includes('started'))) {
-        return;
+      if (isSystem && msg.text) {
+        const lower = msg.text.toLowerCase();
+        if (
+          lower.includes('is now playing') ||
+          lower.includes('started playing') ||
+          lower.includes('started this song') ||
+          lower.includes('now playing')
+        ) {
+          return;
+        }
       }
       
       // Update with new message, preserving keyId if updating an active progress notification with matching id

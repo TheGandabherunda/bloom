@@ -63,11 +63,21 @@ const JIOSAAVN_INSTANCES = [
   'https://bloom-music-api-eta.vercel.app'
 ];
 
+const fetchWithTimeout = async (url, timeoutMs = 8000) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const fetchWithSaavnFallback = async (endpointPath) => {
   let lastError;
   for (const baseUrl of JIOSAAVN_INSTANCES) {
     try {
-      const res = await fetch(`${baseUrl}${endpointPath}`);
+      const res = await fetchWithTimeout(`${baseUrl}${endpointPath}`, 8000);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data && data.success) return data;
@@ -224,7 +234,7 @@ export const getTopVideos = async () => {
 
 export const getTrendingByLocation = async () => {
   try {
-    const res = await fetch('https://ipwho.is/');
+    const res = await fetchWithTimeout('https://ipwho.is/', 3000).catch(() => ({ ok: false }));
     const locationData = res.ok ? await res.json() : {};
     const country = locationData.country || 'Global';
     const isIndia = country === 'India';

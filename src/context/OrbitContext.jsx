@@ -1,15 +1,33 @@
-/* eslint-disable no-empty, no-unused-vars */  
+/* eslint-disable no-empty */
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
-import { pool, signEvent, hexToBytes, DEFAULT_RELAYS } from '../services/nostr';
+import { pool, signEvent, DEFAULT_RELAYS } from '../services/nostr';
 import { getSavedDeletedRecs, saveDeletedRec } from '../utils/chatStorage';
+import {
+  ROLES,
+  BUNDLE_SUFFIX_KEYS,
+  normalizeBannedList,
+  validateHostIntent,
+  validateChatEvent,
+  nextMonotonicCreatedAt,
+  acceptIfFresherEvent,
+} from '../utils/p2pProtocol';
 
 const OrbitContext = createContext(null);
 
+const STATE_PUBLISH_DEBOUNCE_MS = 120;
+const BEACON_PUBLISH_DEBOUNCE_MS = 1000;
+const HOST_RECOVERY_MAX_WAIT_MS = 1500;
+const HOST_EOSE_SETTLE_MS = 150;
+const JOIN_RETRY_INTERVAL_MS = 6000;
+const JOIN_TIMEOUT_MS = 30000;
+
 class MiniEmitter {
   constructor() { this.listeners = {}; }
-  on(event, cb) { 
+  on(event, cb) {
     if (!this.listeners[event]) this.listeners[event] = [];
-    this.listeners[event].push(cb);
+    if (!this.listeners[event].includes(cb)) {
+      this.listeners[event].push(cb);
+    }
   }
   off(event, cb) {
     if (!this.listeners[event]) return;
@@ -17,7 +35,9 @@ class MiniEmitter {
   }
   emit(event, data) {
     if (!this.listeners[event]) return;
-    this.listeners[event].forEach(cb => cb(data));
+    [...this.listeners[event]].forEach(cb => {
+      try { cb(data); } catch (e) {}
+    });
   }
 }
 
@@ -33,22 +53,27 @@ const isMessageDuplicate = (m, msg) => {
   return false;
 };
 
+const isInternalMetaKey = (k) => k === '_seq' || k === '_ts' || k === 'force_sync_trigger';
+
 export const OrbitProvider = ({ children }) => {
   const [status, setStatus] = useState('disconnected');
-  const [peerId, setPeerId] = useState(null); // This is the nostr pubkey
+  const [peerId, setPeerId] = useState(null);
   const [peers, setPeers] = useState([]);
   const [peerNames, setPeerNames] = useState({});
   const [peerRoles, setPeerRoles] = useState({});
   const [isHost, setIsHost] = useState(false);
   const [roomId, setRoomId] = useState(null);
   const [hostId, setHostId] = useState(null);
-  
+
   const deletedRecsRef = useRef(new Set());
   const peerRolesRef = useRef({});
   const peerNamesRef = useRef({});
+  const bannedRef = useRef([]);
   const statusRef = useRef('disconnected');
   const roomRef = useRef(null);
-  
+  const peerIdRef = useRef(null);
+  const sessionGenRef = useRef(0);
+
   const skRef = useRef(null);
   const relaysRef = useRef([]);
   const hostIdRef = useRef(null);
@@ -57,298 +82,422 @@ export const OrbitProvider = ({ children }) => {
   const subRef = useRef(null);
   const beaconIntervalRef = useRef(null);
   const joinIntervalRef = useRef(null);
+  const joinTimeoutRef = useRef(null);
+  const hostReadyTimeoutRef = useRef(null);
   const statePublishTimeoutRef = useRef(null);
   const beaconPublishTimeoutRef = useRef(null);
+  const unloadCleanupRef = useRef(null);
+
+  const lastCreatedAtRef = useRef(new Map());
+  const seenEventMetaRef = useRef(new Map());
+  const seqCounterRef = useRef(0);
+  const initialEoseDoneRef = useRef(false);
+  const joinedAtSecRef = useRef(0);
+  const recoveredStateSecRef = useRef(0);
 
   useEffect(() => { peerRolesRef.current = peerRoles; }, [peerRoles]);
   useEffect(() => { peerNamesRef.current = peerNames; }, [peerNames]);
+  useEffect(() => { peerIdRef.current = peerId; }, [peerId]);
 
   const [stateDbReady, setStateDbReady] = useState(null);
   const [chatDbReady, setChatDbReady] = useState(null);
 
-  const setStatusWrapped = (newStatus) => {
+  const setStatusWrapped = useCallback((newStatus) => {
     statusRef.current = newStatus;
     setStatus(newStatus);
-  };
+  }, []);
 
-  const publishSigned = async (eventTemplate) => {
+  const publishSigned = useCallback(async (eventTemplate, { awaitPublish = false, timeoutMs = 800 } = {}) => {
     try {
-      console.log(`[Nostr] Attempting to sign and publish event kind: ${eventTemplate.kind}`, eventTemplate);
       let signedEvent;
       if (skRef.current === 'extension') {
+        if (!window.nostr?.signEvent) {
+          console.error('[Nostr] window.nostr extension is unavailable for signing.');
+          return null;
+        }
         signedEvent = await window.nostr.signEvent(eventTemplate);
       } else {
         if (!skRef.current) {
-          console.error('[Nostr] FATAL: skRef.current is null or undefined! Cannot sign event.');
+          console.error('[Nostr] Missing signing key.');
+          return null;
         }
         signedEvent = signEvent(eventTemplate, skRef.current);
       }
-      console.log(`[Nostr] Successfully signed event, publishing to pool...`, signedEvent);
-      try {
-        const results = pool.publish(relaysRef.current, signedEvent);
+
+      const targetRelays = relaysRef.current?.length > 0 ? relaysRef.current : DEFAULT_RELAYS;
+      const results = pool.publish(targetRelays, signedEvent);
+      if (awaitPublish) {
+        const settlePromise = Array.isArray(results)
+          ? Promise.allSettled(results)
+          : (results && typeof results.then === 'function' ? results.catch(() => {}) : Promise.resolve());
+        await Promise.race([
+          settlePromise,
+          new Promise(resolve => setTimeout(resolve, timeoutMs)),
+        ]);
+      } else {
         if (Array.isArray(results)) {
           Promise.allSettled(results).then(() => {});
         } else if (results && typeof results.catch === 'function') {
           results.catch(() => {});
         }
-      } catch (err) {
-        console.warn('[Nostr] pool.publish error:', err);
       }
+      return signedEvent;
     } catch (e) {
-      console.error("[Nostr] Failed to publish event", e);
+      console.error('[Nostr] Failed to publish event:', e);
+      return null;
     }
-  };
+  }, []);
 
   const deleteRoom = useCallback(async () => {
-    if (isHostRef.current && roomRef.current && skRef.current) {
-      console.log(`[Nostr] Deleting room ${roomRef.current} from network...`);
+    const activeRoom = roomRef.current;
+    const myPk = peerIdRef.current;
+    if (isHostRef.current && activeRoom && skRef.current && myPk) {
+      console.log(`[Nostr] Deleting room ${activeRoom} from network...`);
+      const dVal = activeRoom.startsWith('bloom-') ? activeRoom : `bloom-${activeRoom}`;
       const beaconEvent = {
         kind: 30311,
-        created_at: Math.floor(Date.now() / 1000),
+        created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, `beacon:${dVal}`),
         tags: [
-          ['d', `bloom-${roomRef.current}`],
+          ['d', dVal],
           ['status', 'ended'],
-          ['p', peerId, 'host']
+          ['p', myPk, 'host'],
         ],
-        content: JSON.stringify({ roomId: roomRef.current, activePeerIds: [], hostPk: peerId })
+        content: JSON.stringify({ roomId: activeRoom, activePeerIds: [], hostPk: myPk }),
       };
+
+      const endStateEvent = {
+        kind: 30000,
+        created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, activeRoom),
+        tags: [['d', activeRoom]],
+        content: JSON.stringify({ room_ended: true, _seq: ++seqCounterRef.current, _ts: Date.now() }),
+      };
+
       try {
-        await publishSigned(beaconEvent);
-        
-        // Broadcast room_ended to connected peers so they are kicked
-        const endStateEvent = {
-          kind: 30000,
-          created_at: Math.floor(Date.now() / 1000),
-          tags: [['d', roomRef.current]],
-          content: JSON.stringify({ room_ended: true })
-        };
-        await publishSigned(endStateEvent);
-        
-        console.log(`[Nostr] Room marked as ended on relays.`);
+        await Promise.all([
+          publishSigned(beaconEvent, { awaitPublish: true }),
+          publishSigned(endStateEvent, { awaitPublish: true }),
+        ]);
+        console.log('[Nostr] Room marked as ended on relays.');
       } catch (err) {
         console.error('[Nostr] Error deleting room:', err);
       }
     }
-  }, [peerId]);
+  }, [publishSigned]);
+
+  const clearAllTimers = useCallback(() => {
+    if (beaconIntervalRef.current) { clearInterval(beaconIntervalRef.current); beaconIntervalRef.current = null; }
+    if (joinIntervalRef.current) { clearInterval(joinIntervalRef.current); joinIntervalRef.current = null; }
+    if (joinTimeoutRef.current) { clearTimeout(joinTimeoutRef.current); joinTimeoutRef.current = null; }
+    if (hostReadyTimeoutRef.current) { clearTimeout(hostReadyTimeoutRef.current); hostReadyTimeoutRef.current = null; }
+    if (statePublishTimeoutRef.current) { clearTimeout(statePublishTimeoutRef.current); statePublishTimeoutRef.current = null; }
+    if (beaconPublishTimeoutRef.current) { clearTimeout(beaconPublishTimeoutRef.current); beaconPublishTimeoutRef.current = null; }
+  }, []);
 
   const stopP2P = useCallback(async () => {
-    if (roomRef.current && !isHostRef.current && skRef.current) {
-      const myName = peerNamesRef.current[peerId] || localStorage.getItem('bloom_name') || 'A user';
-      console.log(`[Nostr] Sending leave intent for room ${roomRef.current}`);
+    sessionGenRef.current += 1;
+    const activeRoom = roomRef.current;
+    const myPk = peerIdRef.current;
+
+    if (unloadCleanupRef.current) {
+      try { unloadCleanupRef.current(); } catch (e) {}
+      unloadCleanupRef.current = null;
+    }
+
+    clearAllTimers();
+
+    if (activeRoom && !isHostRef.current && skRef.current && myPk) {
+      const myName = peerNamesRef.current[myPk] || localStorage.getItem('bloom_name') || 'A user';
       try {
-        const leaveTags = [['d', `leave-${roomRef.current}`]];
+        const leaveTags = [['d', `leave-${activeRoom}`]];
         if (hostIdRef.current) {
           leaveTags.push(['p', hostIdRef.current]);
         }
         await publishSigned({
           kind: 30000,
-          created_at: Math.floor(Date.now() / 1000),
+          created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, `leave-${activeRoom}`),
           tags: leaveTags,
-          content: JSON.stringify({ displayName: myName })
-        });
+          content: JSON.stringify({ displayName: myName, ts: Date.now() }),
+        }, { awaitPublish: true, timeoutMs: 600 });
       } catch (e) {}
     }
+
     if (subRef.current) {
       try { subRef.current.close(); } catch (e) {}
       subRef.current = null;
     }
-    if (beaconIntervalRef.current) clearInterval(beaconIntervalRef.current);
-    if (joinIntervalRef.current) clearInterval(joinIntervalRef.current);
-    if (statePublishTimeoutRef.current) clearTimeout(statePublishTimeoutRef.current);
-    if (beaconPublishTimeoutRef.current) clearTimeout(beaconPublishTimeoutRef.current);
 
     window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
 
     roomRef.current = null;
+    peerRolesRef.current = {};
+    peerNamesRef.current = {};
+    bannedRef.current = [];
+    deletedRecsRef.current = new Set();
+    lastCreatedAtRef.current = new Map();
+    seenEventMetaRef.current = new Map();
+    seqCounterRef.current = 0;
+    initialEoseDoneRef.current = false;
+    recoveredStateSecRef.current = 0;
+    isHostRef.current = false;
+    hostIdRef.current = null;
+
     setStateDbReady(null);
     setChatDbReady(null);
     setPeers([]);
     setPeerNames({});
     setPeerRoles({});
-    peerRolesRef.current = {};
-    peerNamesRef.current = {};
-    deletedRecsRef.current = new Set();
-    isHostRef.current = false;
     setIsHost(false);
-    hostIdRef.current = null;
     setHostId(null);
     setRoomId(null);
     setStatusWrapped('disconnected');
-  }, [peerId]);
+  }, [clearAllTimers, publishSigned, setStatusWrapped]);
 
-  const initP2P = useCallback(async (roomId, displayName, isHost = false, hostId = null, nostrPk = null, nostrSk = null, isPublic = false, relays = [], roomName = null) => {
-    if (roomRef.current === roomId && (statusRef.current === 'connected' || statusRef.current === 'initializing')) return;
-    
-    // If switching to a different room, clean up previous room session first
-    if (roomRef.current && roomRef.current !== roomId) {
+  const initP2P = useCallback(async (
+    nextRoomId,
+    displayName,
+    hostFlag = false,
+    initialHostParam = null,
+    nostrPk = null,
+    nostrSk = null,
+    isPublic = false,
+    relays = [],
+    roomName = null
+  ) => {
+    if (!nextRoomId || !nostrPk) return;
+    if (roomRef.current === nextRoomId && (statusRef.current === 'connected' || statusRef.current === 'initializing')) {
+      return;
+    }
+
+    // If switching to a different room or re-initializing from failed/other state, clean up first
+    if (roomRef.current) {
       await stopP2P();
     }
-    
+
+    const mySessionGen = ++sessionGenRef.current;
+
     try {
       setStatusWrapped('initializing');
-      console.log(`[Nostr] initP2P called with: roomId=${roomId}, isHost=${isHost}, hostId=${hostId}, nostrPk=${nostrPk}, hasNostrSk=${!!nostrSk}, isPublic=${isPublic}, roomName=${roomName}`);
-      console.log('Connecting to Nostr Relays...');
+      const activeRelays = relays && relays.length > 0 ? relays : DEFAULT_RELAYS;
 
-      roomRef.current = roomId;
-      setRoomId(roomId);
-      setPeerId(nostrPk);
+      roomRef.current = nextRoomId;
+      peerIdRef.current = nostrPk;
       skRef.current = nostrSk;
-      const initialHostId = isHost ? nostrPk : (hostId || null);
+      const initialHostId = hostFlag ? nostrPk : (initialHostParam || null);
       hostIdRef.current = initialHostId;
-      setHostId(initialHostId);
-      isHostRef.current = isHost;
-      setIsHost(isHost);
-      isPublicRef.current = isPublic;
-      relaysRef.current = relays;
+      isHostRef.current = Boolean(hostFlag);
+      isPublicRef.current = Boolean(isPublic);
+      relaysRef.current = activeRelays;
+      joinedAtSecRef.current = Math.floor(Date.now() / 1000);
+      initialEoseDoneRef.current = false;
+      recoveredStateSecRef.current = 0;
+      bannedRef.current = [];
+      lastCreatedAtRef.current = new Map();
+      seenEventMetaRef.current = new Map();
+      seqCounterRef.current = 0;
 
-      deletedRecsRef.current = getSavedDeletedRecs(roomId);
+      setRoomId(nextRoomId);
+      setPeerId(nostrPk);
+      setHostId(initialHostId);
+      setIsHost(Boolean(hostFlag));
+
+      deletedRecsRef.current = getSavedDeletedRecs(nextRoomId);
+
+      const syncPeerStateToReact = (storeObj, includeHost = true) => {
+        const currentBanned = normalizeBannedList(storeObj['banned']);
+        bannedRef.current = currentBanned;
+
+        const nextNames = {};
+        const nextRoles = {};
+        const nextPeersSet = new Set();
+
+        Object.keys(storeObj).forEach((k) => {
+          if (k.startsWith('peer_name_') && storeObj[k]) {
+            const pk = k.slice('peer_name_'.length);
+            if (!currentBanned.includes(pk)) {
+              nextNames[pk] = storeObj[k];
+              nextPeersSet.add(pk);
+            }
+          } else if (k.startsWith('peer_role_') && storeObj[k]) {
+            const pk = k.slice('peer_role_'.length);
+            if (!currentBanned.includes(pk)) {
+              nextRoles[pk] = storeObj[k];
+              nextPeersSet.add(pk);
+            }
+          }
+        });
+
+        if (includeHost && hostIdRef.current && !currentBanned.includes(hostIdRef.current)) {
+          nextRoles[hostIdRef.current] = ROLES.OWNER;
+          nextPeersSet.add(hostIdRef.current);
+        }
+
+        peerNamesRef.current = nextNames;
+        peerRolesRef.current = nextRoles;
+        setPeerNames(nextNames);
+        setPeerRoles(nextRoles);
+        setPeers(Array.from(nextPeersSet));
+      };
+
+      const scheduleBeaconPublish = () => {
+        if (!isHostRef.current || !isPublicRef.current) return;
+        if (beaconPublishTimeoutRef.current) clearTimeout(beaconPublishTimeoutRef.current);
+        beaconPublishTimeoutRef.current = setTimeout(() => {
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) return;
+          const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
+          const dVal = nextRoomId.startsWith('bloom-') ? nextRoomId : `bloom-${nextRoomId}`;
+          const hostPkVal = hostIdRef.current || nostrPk;
+          const beaconEvent = {
+            kind: 30311,
+            created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, `beacon:${dVal}`),
+            tags: [
+              ['d', dVal],
+              ['title', `Bloom Room: ${activeRoomName}`],
+              ['status', 'live'],
+              ['t', 'music'],
+              ...(hostPkVal ? [['p', hostPkVal, 'host']] : []),
+            ],
+            content: JSON.stringify({
+              roomId: nextRoomId,
+              roomName: activeRoomName,
+              hostName: (hostPkVal ? peerNamesRef.current[hostPkVal] : null) || displayName,
+              currentTrack: stateProxy.store['currentTrack'],
+              activePeers: Object.keys(peerNamesRef.current).length || 1,
+              hostPk: hostPkVal,
+            }),
+          };
+          publishSigned(beaconEvent);
+        }, BEACON_PUBLISH_DEBOUNCE_MS);
+      };
+
+      const flushDirtyState = async () => {
+        if (sessionGenRef.current !== mySessionGen || !isHostRef.current || roomRef.current !== nextRoomId) return;
+
+        const currentDirty = Array.from(stateProxy.dirtyKeys);
+        stateProxy.dirtyKeys.clear();
+        if (currentDirty.length === 0) return;
+
+        const specialKeys = new Set(Object.keys(BUNDLE_SUFFIX_KEYS));
+        const needsMain = currentDirty.some((k) => !specialKeys.has(k));
+
+        const publishBundle = async (suffix, keysFilter) => {
+          const data = {};
+          let hasData = false;
+          Object.entries(stateProxy.store).forEach(([k, v]) => {
+            if (!isInternalMetaKey(k) && keysFilter(k)) {
+              data[k] = v;
+              hasData = true;
+            }
+          });
+          if (!hasData && suffix === '') {
+            // Even if empty, ensure main bundle has room marker if needed
+            return;
+          }
+          if (!hasData) return;
+
+          const dTag = `${nextRoomId}${suffix}`;
+          data._seq = ++seqCounterRef.current;
+          data._ts = Date.now();
+
+          await publishSigned({
+            kind: 30000,
+            created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, dTag),
+            tags: [['d', dTag]],
+            content: JSON.stringify(data),
+          });
+        };
+
+        const tasks = [];
+        // Publish -time and queue bundles before main bundle so joining peers have live playhead & queue ready
+        for (const key of ['currentTime', 'queue', 'originalQueue', 'chat_history', 'currentLyrics']) {
+          if (currentDirty.includes(key)) {
+            tasks.push(publishBundle(BUNDLE_SUFFIX_KEYS[key], (k) => k === key));
+          }
+        }
+        if (needsMain) tasks.push(publishBundle('', (k) => !specialKeys.has(k)));
+        await Promise.allSettled(tasks);
+      };
+
+      const scheduleStatePublish = () => {
+        if (statePublishTimeoutRef.current) clearTimeout(statePublishTimeoutRef.current);
+        statePublishTimeoutRef.current = setTimeout(() => {
+          flushDirtyState();
+        }, STATE_PUBLISH_DEBOUNCE_MS);
+      };
 
       const stateProxy = {
         events: new MiniEmitter(),
         store: {},
         dirtyKeys: new Set(),
+        getSync: (key) => stateProxy.store[key],
         put: async (key, value) => {
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) return;
+          if (!key || isInternalMetaKey(key)) return;
+
           if (isHostRef.current) {
-            // Host updates local state
-            stateProxy.store[key] = value;
-            stateProxy.dirtyKeys.add(key);
-            stateProxy.events.emit('update', { payload: { key, value } });
-            window.dispatchEvent(new CustomEvent('orbit:state:update', { detail: { key, value }, payload: { key, value } }));
-            
-            // Check for names/roles/banned directly
             if (key === 'banned') {
-              const bannedList = Array.isArray(value) ? value : (value ? [value] : []);
-              bannedList.forEach(bannedPk => {
+              const bannedList = normalizeBannedList(value);
+              bannedRef.current = bannedList;
+              stateProxy.store[key] = bannedList;
+              bannedList.forEach((bannedPk) => {
                 delete stateProxy.store[`peer_name_${bannedPk}`];
                 delete stateProxy.store[`peer_role_${bannedPk}`];
               });
-              setPeers(prev => prev.filter(p => !bannedList.includes(p)));
-              setPeerNames(prev => {
-                const next = { ...prev };
-                bannedList.forEach(bannedPk => delete next[bannedPk]);
-                return next;
-              });
-              setPeerRoles(prev => {
-                const next = { ...prev };
-                bannedList.forEach(bannedPk => delete next[bannedPk]);
-                return next;
-              });
+              syncPeerStateToReact(stateProxy.store);
             } else if (key.startsWith('peer_name_')) {
-              const pubkey = key.replace('peer_name_', '');
+              const pubkey = key.slice('peer_name_'.length);
               if (!value) {
                 delete stateProxy.store[key];
-                delete peerNamesRef.current[pubkey];
-                setPeers(prev => prev.filter(p => p !== pubkey));
-                setPeerNames(prev => {
-                  const next = { ...prev };
-                  delete next[pubkey];
-                  return next;
-                });
-              } else {
-                peerNamesRef.current[pubkey] = value;
-                setPeerNames(prev => ({...prev, [pubkey]: value}));
-                setPeers(prev => [...new Set([...prev, pubkey])]);
+              } else if (!bannedRef.current.includes(pubkey)) {
+                stateProxy.store[key] = value;
               }
+              syncPeerStateToReact(stateProxy.store);
             } else if (key.startsWith('peer_role_')) {
-              const pubkey = key.replace('peer_role_', '');
+              const pubkey = key.slice('peer_role_'.length);
               if (!value) {
                 delete stateProxy.store[key];
-                delete peerRolesRef.current[pubkey];
-                setPeerRoles(prev => {
-                  const next = { ...prev };
-                  delete next[pubkey];
-                  return next;
-                });
-              } else {
-                peerRolesRef.current[pubkey] = value;
-                setPeerRoles(prev => ({...prev, [pubkey]: value}));
+              } else if (!bannedRef.current.includes(pubkey)) {
+                stateProxy.store[key] = value;
               }
+              syncPeerStateToReact(stateProxy.store);
+            } else {
+              stateProxy.store[key] = value;
             }
-            
-            // Debounce state publish
-            if (statePublishTimeoutRef.current) clearTimeout(statePublishTimeoutRef.current);
-            statePublishTimeoutRef.current = setTimeout(async () => {
-              const currentDirty = Array.from(stateProxy.dirtyKeys);
-              stateProxy.dirtyKeys.clear();
-              
-              const needsMain = currentDirty.some(k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime' && k !== 'currentLyrics');
-              const needsQueue = currentDirty.includes('queue');
-              const needsOriginalQueue = currentDirty.includes('originalQueue');
-              const needsChat = currentDirty.includes('chat_history');
-              const needsTime = currentDirty.includes('currentTime');
-              const needsLyrics = currentDirty.includes('currentLyrics');
-              
-              const publishBundle = async (suffix, keysFilter) => {
-                 const data = {};
-                 let hasData = false;
-                 Object.entries(stateProxy.store).forEach(([k, v]) => {
-                    if (keysFilter(k)) {
-                       data[k] = v;
-                       hasData = true;
-                    }
-                 });
-                 if (!hasData) return;
-                 await publishSigned({
-                   kind: 30000,
-                   created_at: Math.floor(Date.now() / 1000),
-                   tags: [['d', `${roomId}${suffix}`]],
-                   content: JSON.stringify(data)
-                 });
-              };
 
-              if (needsMain) await publishBundle('', k => k !== 'queue' && k !== 'originalQueue' && k !== 'chat_history' && k !== 'currentTime' && k !== 'currentLyrics');
-              if (needsQueue) await publishBundle('-queue', k => k === 'queue');
-              if (needsOriginalQueue) await publishBundle('-originalQueue', k => k === 'originalQueue');
-              if (needsChat) await publishBundle('-chat', k => k === 'chat_history');
-              if (needsTime) await publishBundle('-time', k => k === 'currentTime');
-              if (needsLyrics) await publishBundle('-lyrics', k => k === 'currentLyrics');
-            }, 500);
+            stateProxy.dirtyKeys.add(key);
+            stateProxy.events.emit('update', { payload: { key, value: stateProxy.store[key] ?? null } });
+            window.dispatchEvent(
+              new CustomEvent('orbit:state:update', {
+                detail: { key, value: stateProxy.store[key] ?? null },
+              })
+            );
 
-            // Debounce beacon publish if public
+            scheduleStatePublish();
+
             if (isPublicRef.current && (key === 'currentTrack' || key === 'roomName' || key.startsWith('peer_name_'))) {
-               if (beaconPublishTimeoutRef.current) clearTimeout(beaconPublishTimeoutRef.current);
-               beaconPublishTimeoutRef.current = setTimeout(() => {
-                  const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
-                  const dVal = roomId.startsWith('bloom-') ? roomId : `bloom-${roomId}`;
-                  const hostPkVal = hostIdRef.current || nostrPk;
-                  const beaconEvent = {
-                    kind: 30311,
-                    created_at: Math.floor(Date.now() / 1000),
-                    tags: [
-                      ['d', dVal],
-                      ['title', `Bloom Room: ${activeRoomName}`],
-                      ['status', 'live'],
-                      ['t', 'music'],
-                      ...(hostPkVal ? [['p', hostPkVal, 'host']] : [])
-                    ],
-                    content: JSON.stringify({ 
-                      roomId, 
-                      roomName: activeRoomName,
-                      hostName: (hostPkVal ? peerNamesRef.current[hostPkVal] : null) || displayName, 
-                      currentTrack: stateProxy.store['currentTrack'],
-                      activePeers: Object.keys(peerNamesRef.current).length,
-                      hostPk: hostPkVal
-                    })
-                  };
-                  publishSigned(beaconEvent);
-               }, 1000);
+              scheduleBeaconPublish();
             }
           } else {
-            // Peer sends intent to host (using Replaceable event 30000 to prevent ephemeral drops and spam)
-            const intentTags = [['d', `intent-${roomId}-${key}`]];
+            // Non-host peer sends state intent to Host
+            const intentDTag = `intent-${nextRoomId}-${key}`;
+            const intentTags = [['d', intentDTag]];
             if (hostIdRef.current) {
               intentTags.push(['p', hostIdRef.current]);
             }
             await publishSigned({
               kind: 30000,
-              created_at: Math.floor(Date.now() / 1000),
+              created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, intentDTag),
               tags: intentTags,
-              content: JSON.stringify({ key, value, ts: Date.now() }) // ts ensures content changes
+              content: JSON.stringify({
+                key,
+                value,
+                _seq: ++seqCounterRef.current,
+                ts: Date.now(),
+              }),
             });
           }
         },
         get: async (key) => stateProxy.store[key],
-        all: async () => Object.entries(stateProxy.store).map(([key, value]) => ({ key, value }))
+        all: async () => Object.entries(stateProxy.store).map(([key, value]) => ({ key, value })),
       };
 
       setStateDbReady(stateProxy);
@@ -357,83 +506,85 @@ export const OrbitProvider = ({ children }) => {
         events: new MiniEmitter(),
         arr: [],
         add: async (msg) => {
-          if (!msg) return;
+          if (!msg || sessionGenRef.current !== mySessionGen) return;
           if (!chatProxy.arr) chatProxy.arr = [];
 
-          if (msg.type === 'recommendation') {
+          const msgWithMeta = {
+            ...msg,
+            id: msg.id || `${msg.type || 'msg'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          };
+
+          if (msgWithMeta.type === 'recommendation') {
             const deletedSet = new Set([...deletedRecsRef.current, ...getSavedDeletedRecs(roomRef.current)]);
-            if (deletedSet.has(msg.id)) {
-              console.log(`[OrbitContext] Dropping locally added deleted recommendation ${msg.id}`);
-              return;
-            }
+            if (deletedSet.has(msgWithMeta.id)) return;
           }
 
-          if (msg.type === 'recommendation_vote') {
-            const rec = chatProxy.arr.find(m => m.id === msg.recommendationId);
+          if (msgWithMeta.type === 'recommendation_vote') {
+            const rec = chatProxy.arr.find(m => m.id === msgWithMeta.recommendationId);
             if (rec) {
               if (!rec.votes) rec.votes = {};
-              if (msg.vote === null) {
-                delete rec.votes[msg.peerId];
+              if (msgWithMeta.vote === null) {
+                delete rec.votes[msgWithMeta.peerId];
               } else {
-                rec.votes[msg.peerId] = msg.vote;
+                rec.votes[msgWithMeta.peerId] = msgWithMeta.vote;
               }
               chatProxy.events.emit('update', { payload: { value: { ...rec } } });
             }
-          } else if (msg.type === 'recommendation_status') {
-            const rec = chatProxy.arr.find(m => m.id === msg.recommendationId);
+          } else if (msgWithMeta.type === 'recommendation_status') {
+            const rec = chatProxy.arr.find(m => m.id === msgWithMeta.recommendationId);
             if (rec) {
-              rec.status = msg.status;
+              rec.status = msgWithMeta.status;
               chatProxy.events.emit('update', { payload: { value: { ...rec } } });
             }
-          } else if (msg.type === 'recommendation_delete') {
-            deletedRecsRef.current.add(msg.recommendationId);
-            saveDeletedRec(msg.recommendationId, roomRef.current);
+          } else if (msgWithMeta.type === 'recommendation_delete') {
+            deletedRecsRef.current.add(msgWithMeta.recommendationId);
+            saveDeletedRec(msgWithMeta.recommendationId, roomRef.current);
             chatProxy.arr = (chatProxy.arr || []).filter(
-              m => m.id !== msg.recommendationId && m.recommendationId !== msg.recommendationId
+              m => m.id !== msgWithMeta.recommendationId && m.recommendationId !== msgWithMeta.recommendationId
             );
-            chatProxy.events.emit('update', { payload: { value: msg } });
+            chatProxy.events.emit('update', { payload: { value: msgWithMeta } });
           } else {
-            const isDuplicate = chatProxy.arr.some(m => isMessageDuplicate(m, msg));
+            const isDuplicate = chatProxy.arr.some(m => isMessageDuplicate(m, msgWithMeta));
             if (!isDuplicate) {
-              chatProxy.arr.push(msg);
+              chatProxy.arr.push(msgWithMeta);
               if (chatProxy.arr.length > 200) chatProxy.arr.shift();
-              chatProxy.events.emit('update', { payload: { value: msg } });
+              chatProxy.events.emit('update', { payload: { value: msgWithMeta } });
             }
           }
 
           if (isHostRef.current) {
             const currentHistory = stateProxy.store['chat_history'] || [];
-            if (msg.type === 'recommendation_delete') {
+            if (msgWithMeta.type === 'recommendation_delete') {
               const updatedHistory = currentHistory.filter(
-                m => m.id !== msg.recommendationId && m.recommendationId !== msg.recommendationId
+                m => m.id !== msgWithMeta.recommendationId && m.recommendationId !== msgWithMeta.recommendationId
               );
               stateProxy.put('chat_history', updatedHistory);
-            } else if (msg.type === 'recommendation_vote' || msg.type === 'recommendation_status') {
-              const histIdx = currentHistory.findIndex(m => m.id === msg.recommendationId);
+            } else if (msgWithMeta.type === 'recommendation_vote' || msgWithMeta.type === 'recommendation_status') {
+              const histIdx = currentHistory.findIndex(m => m.id === msgWithMeta.recommendationId);
               if (histIdx !== -1) {
                 const target = { ...currentHistory[histIdx] };
-                if (msg.type === 'recommendation_vote') {
+                if (msgWithMeta.type === 'recommendation_vote') {
                   if (!target.votes) target.votes = {};
-                  if (msg.vote === null) delete target.votes[msg.peerId];
-                  else target.votes[msg.peerId] = msg.vote;
+                  if (msgWithMeta.vote === null) delete target.votes[msgWithMeta.peerId];
+                  else target.votes[msgWithMeta.peerId] = msgWithMeta.vote;
                 } else {
-                  target.status = msg.status;
+                  target.status = msgWithMeta.status;
                 }
-                currentHistory[histIdx] = target;
-                stateProxy.put('chat_history', [...currentHistory]);
+                const nextHistory = [...currentHistory];
+                nextHistory[histIdx] = target;
+                stateProxy.put('chat_history', nextHistory);
               }
-            } else {
-              if (!currentHistory.some(m => isMessageDuplicate(m, msg))) {
-                const updatedHistory = [...currentHistory, msg].slice(-100);
-                stateProxy.put('chat_history', updatedHistory);
-              }
+            } else if (!currentHistory.some(m => isMessageDuplicate(m, msgWithMeta))) {
+              const updatedHistory = [...currentHistory, msgWithMeta].slice(-100);
+              stateProxy.put('chat_history', updatedHistory);
             }
           }
+
           await publishSigned({
             kind: 9,
             created_at: Math.floor(Date.now() / 1000),
-            tags: [['h', roomId]],
-            content: JSON.stringify(msg)
+            tags: [['h', nextRoomId]],
+            content: JSON.stringify(msgWithMeta),
           });
         },
         all: async () => {
@@ -446,163 +597,181 @@ export const OrbitProvider = ({ children }) => {
               return true;
             })
             .map(value => ({ payload: { value } }));
-        }
+        },
       };
 
       setChatDbReady(chatProxy);
 
-      // Set up subscriptions
-      const hostPubKey = isHost ? nostrPk : hostIdRef.current;
+      // Set up Nostr subscriptions
+      const hostPubKey = hostFlag ? nostrPk : hostIdRef.current;
       const stateFilter = {
         kinds: [30000],
-        '#d': [roomId, `${roomId}-queue`, `${roomId}-originalQueue`, `${roomId}-chat`, `${roomId}-time`, `${roomId}-lyrics`]
+        '#d': [
+          nextRoomId,
+          `${nextRoomId}-queue`,
+          `${nextRoomId}-originalQueue`,
+          `${nextRoomId}-chat`,
+          `${nextRoomId}-time`,
+          `${nextRoomId}-lyrics`,
+        ],
       };
       if (hostPubKey) {
         stateFilter.authors = [hostPubKey];
       }
+
       const filters = [
         stateFilter,
-        { kinds: [9], '#h': [roomId] }, // Chat
+        { kinds: [9], '#h': [nextRoomId], limit: 100 },
       ];
-      
-      if (isHost) {
-        filters.push({ kinds: [30000], '#p': [nostrPk] }); // State intents & Join intents directly tagged to host
-        filters.push({ kinds: [30000], '#d': [`join-${roomId}`, `leave-${roomId}`] }); // Discovery join/leave intents
+
+      if (hostFlag) {
+        filters.push({ kinds: [30000], '#p': [nostrPk] });
+        filters.push({ kinds: [30000], '#d': [`join-${nextRoomId}`, `leave-${nextRoomId}`] });
       }
 
-      console.log(`[Nostr] Subscribing with filters:`, filters);
+      const completeHostRecovery = () => {
+        if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) return;
+        if (!isHostRef.current || statusRef.current === 'connected') return;
+        stateProxy.put(`peer_name_${nostrPk}`, displayName);
+        stateProxy.put(`peer_role_${nostrPk}`, ROLES.OWNER);
+        if (roomName) {
+          stateProxy.put('roomName', roomName);
+        }
+        setStatusWrapped('connected');
+      };
 
-      subRef.current = pool.subscribeMany(relays, filters, {
+      subRef.current = pool.subscribeMany(activeRelays, filters, {
+        oneose() {
+          if (sessionGenRef.current !== mySessionGen) return;
+          initialEoseDoneRef.current = true;
+          if (isHostRef.current && statusRef.current === 'initializing') {
+            if (hostReadyTimeoutRef.current) clearTimeout(hostReadyTimeoutRef.current);
+            hostReadyTimeoutRef.current = setTimeout(completeHostRecovery, HOST_EOSE_SETTLE_MS);
+          }
+        },
         onevent(event) {
-          console.log(`[Nostr] Received event id=${event.id} kind=${event.kind} from pubkey=${event.pubkey}`);
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) return;
+
           if (event.kind === 30000) {
             const dTag = event.tags.find(t => t[0] === 'd')?.[1];
-            
-            if (dTag === roomId || dTag === `${roomId}-queue` || dTag === `${roomId}-originalQueue` || dTag === `${roomId}-chat` || dTag === `${roomId}-time` || dTag === `${roomId}-lyrics`) {
-              // Host skips its own echoed events AFTER initial recovery is done.
-              // During 'initializing', the host needs to process stored events from the relay to recover state.
+            const isStateBundle =
+              dTag === nextRoomId ||
+              dTag === `${nextRoomId}-queue` ||
+              dTag === `${nextRoomId}-originalQueue` ||
+              dTag === `${nextRoomId}-chat` ||
+              dTag === `${nextRoomId}-time` ||
+              dTag === `${nextRoomId}-lyrics`;
+
+            if (isStateBundle) {
+              // Host skips its own echoed events AFTER initial recovery completes
               if (isHostRef.current && event.pubkey === nostrPk && statusRef.current === 'connected') {
                 return;
               }
-              if (!isHostRef.current && !hostIdRef.current && event.pubkey) {
-                hostIdRef.current = event.pubkey;
-                setHostId(event.pubkey);
+              // Non-host rejects state bundles not authored by the room's host
+              if (!isHostRef.current) {
+                if (hostIdRef.current && event.pubkey !== hostIdRef.current) {
+                  return;
+                }
+                if (!hostIdRef.current && dTag === nextRoomId && event.pubkey) {
+                  hostIdRef.current = event.pubkey;
+                  setHostId(event.pubkey);
+                }
               }
-              // Host state update (received by peers)
+
               try {
                 const data = JSON.parse(event.content);
-                console.log(`[OrbitContext] Parsed state update from relay:`, data);
+                if (!data || typeof data !== 'object') return;
 
-                const newPeerNames = {};
-                const newPeerRoles = {};
-                const peerList = [];
-                const rawBanned = data['banned'] || stateProxy.store['banned'];
-                const bannedList = Array.isArray(rawBanned) ? rawBanned : (rawBanned ? [rawBanned] : []);
+                // Reject older state snapshots delivered out-of-order by slower relays
+                if (!acceptIfFresherEvent(seenEventMetaRef.current, `state:${dTag}`, event, data)) {
+                  return;
+                }
 
-                // Handle deletions from main bundle: if a peer_name_ is in our store but missing in the main bundle, delete it
-                const isMainBundle = dTag === roomId;
+                if (isHostRef.current && typeof event.created_at === 'number') {
+                  recoveredStateSecRef.current = Math.max(recoveredStateSecRef.current, event.created_at);
+                  const prevPub = lastCreatedAtRef.current.get(dTag) || 0;
+                  if (event.created_at > prevPub) {
+                    lastCreatedAtRef.current.set(dTag, event.created_at);
+                  }
+                }
+
+                const rawBanned = 'banned' in data ? data['banned'] : stateProxy.store['banned'];
+                const bannedList = normalizeBannedList(rawBanned);
+                bannedRef.current = bannedList;
+
+                const isMainBundle = dTag === nextRoomId;
+                const removedPeerKeys = [];
                 if (isMainBundle) {
                   Object.keys(stateProxy.store).forEach(key => {
                     if ((key.startsWith('peer_name_') || key.startsWith('peer_role_')) && !(key in data)) {
                       delete stateProxy.store[key];
-                      stateProxy.events.emit('update', { payload: { key, value: null } });
+                      removedPeerKeys.push(key);
                     }
                   });
                 }
 
-                // Phase 1: Update the store so all gets are consistent
+                // Phase 1: Update store atomically before emitting updates so synchronous reads are consistent
                 const changes = [];
                 Object.keys(data).forEach(key => {
+                  if (isInternalMetaKey(key)) return;
+
                   if (JSON.stringify(stateProxy.store[key]) !== JSON.stringify(data[key])) {
                     changes.push({ key, value: data[key] });
                     stateProxy.store[key] = data[key];
                   }
-                  
-                  // Always accumulate peer information
-                  if (key.startsWith('peer_name_') && data[key]) {
-                    const pk = key.replace('peer_name_', '');
-                    if (!bannedList.includes(pk)) {
-                      newPeerNames[pk] = data[key];
-                      peerList.push(pk);
-                    }
-                  } else if (key.startsWith('peer_role_') && data[key]) {
-                    const pk = key.replace('peer_role_', '');
-                    if (!bannedList.includes(pk)) {
-                      newPeerRoles[pk] = data[key];
-                      peerList.push(pk);
-                    }
-                  } else if (key === 'chat_history' && Array.isArray(data[key])) {
+
+                  if (key === 'chat_history' && Array.isArray(data[key])) {
                     const deletedSet = new Set([...deletedRecsRef.current, ...getSavedDeletedRecs(roomRef.current)]);
                     data[key].forEach(msg => {
                       if (!msg) return;
                       if (msg.type === 'recommendation_vote' || msg.type === 'recommendation_status' || msg.type === 'recommendation_delete') return;
                       if (msg.type === 'recommendation' && (!msg.id || deletedSet.has(msg.id))) return;
-                      const isDup = chatProxy.arr.some(m => isMessageDuplicate(m, msg));
-                      if (!isDup) {
+                      if (!chatProxy.arr.some(m => isMessageDuplicate(m, msg))) {
                         chatProxy.arr.push(msg);
                         if (chatProxy.arr.length > 200) chatProxy.arr.shift();
-                        chatProxy.events.emit('update', { payload: { value: msg } });
+                        chatProxy.events.emit('update', { payload: { value: msg, isHistorical: true } });
                       }
                     });
                   }
                 });
 
-                // Phase 2: Emit updates
-                changes.forEach(({ key, value }) => {
-                  console.log(`[OrbitContext] Emitting update for key: ${key}`, value);
-                  stateProxy.events.emit('update', { payload: { key, value } });
-                  window.dispatchEvent(new CustomEvent('orbit:state:update', { detail: { key, value }, payload: { key, value } }));
+                // Strip banned peers from store & update peer React state + refs cleanly
+                bannedList.forEach((bpk) => {
+                  delete stateProxy.store[`peer_name_${bpk}`];
+                  delete stateProxy.store[`peer_role_${bpk}`];
+                });
+                syncPeerStateToReact(stateProxy.store);
 
-                  const isBanned = (key === 'banned' && (value === nostrPk || (Array.isArray(value) && value.includes(nostrPk))));
-                  if (isBanned) {
-                    window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
-                    window.location.href = window.location.pathname;
-                  } else if (key === 'room_ended' && value === true) {
-                    window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
-                    window.location.href = window.location.pathname;
-                  }
+                // Phase 2: Emit state updates in deterministic order (queue & playback flags before track load)
+                const emitOrder = {
+                  banned: 0,
+                  room_ended: 0,
+                  roomName: 1,
+                  isShuffled: 2,
+                  isRepeat: 2,
+                  originalQueue: 3,
+                  queue: 4,
+                  isPlaying: 5,
+                  currentTime: 6,
+                  currentTrack: 7,
+                  currentLyrics: 8,
+                };
+                changes.sort((a, b) => (emitOrder[a.key] ?? 10) - (emitOrder[b.key] ?? 10));
+
+                removedPeerKeys.forEach((key) => {
+                  stateProxy.events.emit('update', { payload: { key, value: null } });
+                  window.dispatchEvent(new CustomEvent('orbit:state:update', { detail: { key, value: null } }));
                 });
 
-                if (bannedList.length > 0) {
-                  bannedList.forEach(bpk => {
-                    delete stateProxy.store[`peer_name_${bpk}`];
-                    delete stateProxy.store[`peer_role_${bpk}`];
-                    delete newPeerNames[bpk];
-                    delete newPeerRoles[bpk];
-                  });
-                  setPeers(prev => prev.filter(p => !bannedList.includes(p)));
-                  setPeerNames(prev => {
-                    const copy = { ...prev };
-                    bannedList.forEach(bpk => delete copy[bpk]);
-                    return copy;
-                  });
-                  setPeerRoles(prev => {
-                    const copy = { ...prev };
-                    bannedList.forEach(bpk => delete copy[bpk]);
-                    return copy;
-                  });
-                } else {
-                  if (isMainBundle) {
-                    // Full reset of peers if it's the main bundle
-                    if (hostIdRef.current) {
-                      newPeerRoles[hostIdRef.current] = 'owner';
-                    }
-                    setPeerNames(newPeerNames);
-                    setPeerRoles(newPeerRoles);
-                    setPeers([...new Set([...peerList, hostIdRef.current].filter(Boolean))]); // Always include host
-                  } else {
-                    if (hostIdRef.current) {
-                      newPeerRoles[hostIdRef.current] = 'owner';
-                    }
-                    if (Object.keys(newPeerNames).length > 0) {
-                      setPeerNames(prev => ({ ...prev, ...newPeerNames }));
-                    }
-                    if (Object.keys(newPeerRoles).length > 0) {
-                      setPeerRoles(prev => ({ ...prev, ...newPeerRoles }));
-                    }
-                    if (peerList.length > 0) {
-                      setPeers(prev => [...new Set([...prev, ...peerList].filter(Boolean))]);
-                    }
+                for (const { key, value } of changes) {
+                  stateProxy.events.emit('update', { payload: { key, value } });
+                  window.dispatchEvent(new CustomEvent('orbit:state:update', { detail: { key, value } }));
+
+                  const isBanned = key === 'banned' && normalizeBannedList(value).includes(nostrPk);
+                  if (isBanned || (key === 'room_ended' && value === true)) {
+                    window.dispatchEvent(new CustomEvent('bloom:stop-playback'));
+                    window.location.href = window.location.pathname;
+                    return;
                   }
                 }
 
@@ -612,124 +781,182 @@ export const OrbitProvider = ({ children }) => {
               } catch (e) {
                 console.error('[OrbitContext] Failed to parse state event from relay:', e);
               }
-            } else if (dTag?.startsWith(`intent-${roomId}-`) && (isHost || isHostRef.current)) {
-              // Peer intent to host
+            } else if (dTag?.startsWith(`intent-${nextRoomId}-`) && isHostRef.current) {
               try {
+                if (event.pubkey === nostrPk) return;
+                // Ignore stale intents authored before the host's recovered state snapshot
+                if (recoveredStateSecRef.current > 0 && event.created_at < recoveredStateSecRef.current) {
+                  return;
+                }
+
                 const intent = JSON.parse(event.content);
-                console.log(`[OrbitContext] Host received state intent from peer ${event.pubkey}:`, intent);
-                
-                // Validate peer has permission (check both ref and store to avoid stale lookups)
-                const role = peerRolesRef.current[event.pubkey]
-                  || stateProxy.store[`peer_role_${event.pubkey}`]
-                  || 'peer';
-                const isSelfUpdate = intent.key === `peer_name_${event.pubkey}`;
-                
-                if (role === 'owner' || role === 'admin' || isSelfUpdate) {
+                if (!intent || typeof intent.key !== 'string') return;
+
+                if (!acceptIfFresherEvent(seenEventMetaRef.current, `intent:${event.pubkey}:${intent.key}`, event, intent)) {
+                  return;
+                }
+
+                const senderRole =
+                  peerRolesRef.current[event.pubkey] ||
+                  stateProxy.store[`peer_role_${event.pubkey}`] ||
+                  ROLES.PEER;
+
+                const validation = validateHostIntent({
+                  key: intent.key,
+                  value: intent.value,
+                  senderPubkey: event.pubkey,
+                  senderRole,
+                  bannedList: bannedRef.current,
+                  peerRoles: peerRolesRef.current,
+                  hostPubkey: nostrPk,
+                });
+
+                if (validation.allowed) {
                   stateProxy.put(intent.key, intent.value);
                 } else {
-                  console.warn(`[OrbitContext] Peer ${event.pubkey} (role=${role}) denied intent for key ${intent.key}`);
+                  console.warn(`[OrbitContext] Denied intent from ${event.pubkey} (${senderRole}) for ${intent.key}: ${validation.reason}`);
                 }
               } catch (e) {
                 console.error('[OrbitContext] Failed to parse intent from peer:', e);
               }
-            } else if (dTag === `join-${roomId}` && (isHost || isHostRef.current)) {
-              // Peer join intent to host
+            } else if (dTag === `join-${nextRoomId}` && isHostRef.current) {
               try {
+                if (event.pubkey === nostrPk) return;
+                if (bannedRef.current.includes(event.pubkey)) return;
+
                 let peerName = null;
+                let parsedJoin = {};
                 try {
-                  const parsed = JSON.parse(event.content);
-                  if (typeof parsed === 'string') peerName = parsed;
-                  else if (parsed && parsed.displayName) peerName = parsed.displayName;
+                  parsedJoin = JSON.parse(event.content);
+                  if (typeof parsedJoin === 'string') peerName = parsedJoin;
+                  else if (parsedJoin && parsedJoin.displayName) peerName = parsedJoin.displayName;
                 } catch (e) {
                   peerName = event.content;
                 }
 
-                console.log(`[OrbitContext] Host received join intent from peer ${event.pubkey}: name=${peerName}`);
-                
-                const isNewPeer = !peerRolesRef.current[event.pubkey];
+                if (!acceptIfFresherEvent(seenEventMetaRef.current, `join:${event.pubkey}`, event, typeof parsedJoin === 'object' ? parsedJoin : null)) {
+                  return;
+                }
+
+                // Ignore stale join events that predate a newer leave event for the same peer
+                const leaveMeta = seenEventMetaRef.current.get(`leave:${event.pubkey}`);
+                if (leaveMeta && event.created_at < leaveMeta.createdAt) {
+                  return;
+                }
+
                 const existingRole = stateProxy.store[`peer_role_${event.pubkey}`] || peerRolesRef.current[event.pubkey];
+                const isNewPeer = !existingRole;
                 if (!existingRole) {
-                  stateProxy.put(`peer_role_${event.pubkey}`, 'peer');
+                  stateProxy.put(`peer_role_${event.pubkey}`, ROLES.PEER);
                 }
                 if (peerName) {
                   stateProxy.put(`peer_name_${event.pubkey}`, peerName);
                 }
 
-                // Force full state sync so the new peer gets the queue, current track, time, and lyrics
+                // Request fresh live playhead from PlaybackContext before syncing
+                window.dispatchEvent(new CustomEvent('bloom:request-time-sync'));
+
                 stateProxy.dirtyKeys.add('queue');
                 stateProxy.dirtyKeys.add('originalQueue');
                 stateProxy.dirtyKeys.add('chat_history');
                 stateProxy.dirtyKeys.add('currentTime');
                 stateProxy.dirtyKeys.add('currentTrack');
+                stateProxy.dirtyKeys.add('isPlaying');
+                stateProxy.dirtyKeys.add('isRepeat');
+                stateProxy.dirtyKeys.add('isShuffled');
                 if (stateProxy.store['currentLyrics']) {
                   stateProxy.dirtyKeys.add('currentLyrics');
                 }
-                
-                // Trigger the debounce explicitly in case put() wasn't called (if role/name was same)
-                stateProxy.put('force_sync_trigger', Date.now());
+                scheduleStatePublish();
 
                 if (isNewPeer && peerName) {
                   const joinMsg = {
+                    id: `sys-join-${event.pubkey}-${event.created_at}`,
                     text: `${peerName} joined the party`,
                     type: 'system',
                     sender: 'System',
                     timestamp: Date.now(),
-                    peerId: event.pubkey
+                    peerId: event.pubkey,
                   };
-                  if (chatProxy?.add) {
-                    chatProxy.add(joinMsg);
-                  }
+                  chatProxy.add(joinMsg);
                 }
               } catch (e) {
                 console.error('[OrbitContext] Failed to parse join intent:', e);
               }
-            } else if (dTag === `leave-${roomId}` && (isHost || isHostRef.current)) {
-              // Peer leave intent to host
+            } else if (dTag === `leave-${nextRoomId}` && isHostRef.current) {
               try {
                 const leavingPk = event.pubkey;
+                if (!leavingPk || leavingPk === nostrPk) return;
+
+                let parsedLeave = {};
                 let leavingName = peerNamesRef.current[leavingPk];
                 try {
-                  const parsed = JSON.parse(event.content);
-                  if (parsed && parsed.displayName) leavingName = parsed.displayName;
+                  parsedLeave = JSON.parse(event.content);
+                  if (parsedLeave && parsedLeave.displayName) leavingName = parsedLeave.displayName;
                 } catch (e) {}
 
-                if (!leavingName) leavingName = 'A user';
+                if (!acceptIfFresherEvent(seenEventMetaRef.current, `leave:${leavingPk}`, event, typeof parsedLeave === 'object' ? parsedLeave : null)) {
+                  return;
+                }
 
-                console.log(`[OrbitContext] Host received leave intent from peer ${leavingPk} (${leavingName})`);
+                // Ignore stale leave events older than the peer's latest join
+                const joinMeta = seenEventMetaRef.current.get(`join:${leavingPk}`);
+                if (joinMeta && event.created_at < joinMeta.createdAt) {
+                  return;
+                }
+
+                const wasPresent = Boolean(peerNamesRef.current[leavingPk] || peerRolesRef.current[leavingPk]);
+                if (!wasPresent) return;
+
+                if (!leavingName) leavingName = 'A user';
 
                 stateProxy.put(`peer_name_${leavingPk}`, null);
                 stateProxy.put(`peer_role_${leavingPk}`, null);
 
                 const leaveMsg = {
+                  id: `sys-leave-${leavingPk}-${event.created_at}`,
                   text: `${leavingName} left the party`,
                   type: 'system',
                   sender: 'System',
                   timestamp: Date.now(),
-                  peerId: event.pubkey
+                  peerId: leavingPk,
                 };
-
-                if (chatProxy?.add) {
-                  chatProxy.add(leaveMsg);
-                }
+                chatProxy.add(leaveMsg);
               } catch (e) {
                 console.error('[OrbitContext] Failed to parse leave intent:', e);
               }
             }
           } else if (event.kind === 9) {
-            // Chat event
             try {
-              const msg = JSON.parse(event.content);
-              console.log('[OrbitContext] Received chat message from relay:', msg);
+              const rawMsg = JSON.parse(event.content);
+              const senderRole =
+                peerRolesRef.current[event.pubkey] ||
+                stateProxy.store[`peer_role_${event.pubkey}`] ||
+                ROLES.PEER;
+              const existingRec = rawMsg?.recommendationId
+                ? chatProxy.arr.find(m => m.id === rawMsg.recommendationId)
+                : null;
+
+              const chatCheck = validateChatEvent({
+                msg: rawMsg,
+                senderPubkey: event.pubkey,
+                senderRole,
+                bannedList: bannedRef.current,
+                existingRec,
+                hostPubkey: hostIdRef.current,
+              });
+              if (!chatCheck.allowed) return;
+
+              const msg = chatCheck.sanitizedMsg;
+              const isHistorical = !initialEoseDoneRef.current && event.created_at < joinedAtSecRef.current - 3;
+
               if (msg.type === 'recommendation_vote') {
                 const rec = chatProxy.arr.find(m => m.id === msg.recommendationId);
                 if (rec) {
                   if (!rec.votes) rec.votes = {};
-                  if (msg.vote === null) {
-                    delete rec.votes[msg.peerId];
-                  } else {
-                    rec.votes[msg.peerId] = msg.vote;
-                  }
-                  chatProxy.events.emit('update', { payload: { value: { ...rec } } });
+                  if (msg.vote === null) delete rec.votes[msg.peerId];
+                  else rec.votes[msg.peerId] = msg.vote;
+                  chatProxy.events.emit('update', { payload: { value: { ...rec }, isHistorical } });
                 }
                 if (isHostRef.current) {
                   const currentHistory = stateProxy.store['chat_history'] || [];
@@ -739,8 +966,9 @@ export const OrbitProvider = ({ children }) => {
                     if (!target.votes) target.votes = {};
                     if (msg.vote === null) delete target.votes[msg.peerId];
                     else target.votes[msg.peerId] = msg.vote;
-                    currentHistory[histIdx] = target;
-                    stateProxy.put('chat_history', [...currentHistory]);
+                    const nextHistory = [...currentHistory];
+                    nextHistory[histIdx] = target;
+                    stateProxy.put('chat_history', nextHistory);
                   }
                 }
                 return;
@@ -750,14 +978,15 @@ export const OrbitProvider = ({ children }) => {
                 const rec = chatProxy.arr.find(m => m.id === msg.recommendationId);
                 if (rec) {
                   rec.status = msg.status;
-                  chatProxy.events.emit('update', { payload: { value: { ...rec } } });
+                  chatProxy.events.emit('update', { payload: { value: { ...rec }, isHistorical } });
                 }
                 if (isHostRef.current) {
                   const currentHistory = stateProxy.store['chat_history'] || [];
                   const histIdx = currentHistory.findIndex(m => m.id === msg.recommendationId);
                   if (histIdx !== -1) {
-                    currentHistory[histIdx] = { ...currentHistory[histIdx], status: msg.status };
-                    stateProxy.put('chat_history', [...currentHistory]);
+                    const nextHistory = [...currentHistory];
+                    nextHistory[histIdx] = { ...currentHistory[histIdx], status: msg.status };
+                    stateProxy.put('chat_history', nextHistory);
                   }
                 }
                 return;
@@ -765,10 +994,7 @@ export const OrbitProvider = ({ children }) => {
 
               if (msg.type === 'recommendation') {
                 const deletedSet = new Set([...deletedRecsRef.current, ...getSavedDeletedRecs(roomRef.current)]);
-                if (!msg.id || deletedSet.has(msg.id)) {
-                  console.log(`[OrbitContext] Dropping deleted recommendation from relay: ${msg.id}`);
-                  return;
-                }
+                if (!msg.id || deletedSet.has(msg.id)) return;
               }
 
               if (msg.type === 'recommendation_delete') {
@@ -784,7 +1010,7 @@ export const OrbitProvider = ({ children }) => {
                   );
                   stateProxy.put('chat_history', updatedHistory);
                 }
-                chatProxy.events.emit('update', { payload: { value: msg } });
+                chatProxy.events.emit('update', { payload: { value: msg, isHistorical } });
                 return;
               }
 
@@ -792,7 +1018,7 @@ export const OrbitProvider = ({ children }) => {
               if (!isDuplicate) {
                 chatProxy.arr.push(msg);
                 if (chatProxy.arr.length > 200) chatProxy.arr.shift();
-                chatProxy.events.emit('update', { payload: { value: msg } });
+                chatProxy.events.emit('update', { payload: { value: msg, isHistorical } });
               }
               if (isHostRef.current) {
                 const currentHistory = stateProxy.store['chat_history'] || [];
@@ -801,121 +1027,164 @@ export const OrbitProvider = ({ children }) => {
                   stateProxy.put('chat_history', updatedHistory);
                 }
               }
-              window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: msg }));
+
+              if (!isHistorical && !isDuplicate) {
+                window.dispatchEvent(new CustomEvent('bloom:chat-message', { detail: msg }));
+              }
             } catch (e) {
               console.error('[OrbitContext] Failed to parse chat event:', e);
             }
           }
-        }
+        },
       });
 
-      // Initial Local State Setup
-      if (isHost) {
-        setPeerNames(prev => ({ ...prev, [nostrPk]: displayName }));
-        setPeerRoles(prev => ({ ...prev, [nostrPk]: 'owner' }));
-        peerRolesRef.current = { ...peerRolesRef.current, [nostrPk]: 'owner' };
-        peerNamesRef.current = { ...peerNamesRef.current, [nostrPk]: displayName };
-        setPeers(prev => [...new Set([...prev, nostrPk])]);
-        
-        // Wait briefly for WebSockets to open before slamming them with the initial state
-        setTimeout(() => {
-          if (roomRef.current !== roomId) return;
-          stateProxy.put(`peer_name_${nostrPk}`, displayName);
-          stateProxy.put(`peer_role_${nostrPk}`, 'owner');
-          if (roomName) {
-            stateProxy.put('roomName', roomName);
-          }
-          setStatusWrapped('connected');
-        }, 1500);
+      if (hostFlag) {
+        peerNamesRef.current = { [nostrPk]: displayName };
+        peerRolesRef.current = { [nostrPk]: ROLES.OWNER };
+        setPeerNames({ [nostrPk]: displayName });
+        setPeerRoles({ [nostrPk]: ROLES.OWNER });
+        setPeers([nostrPk]);
 
-        // Heartbeat beacon every 30s to ensure Lobby visibility without spamming
+        hostReadyTimeoutRef.current = setTimeout(completeHostRecovery, HOST_RECOVERY_MAX_WAIT_MS);
+
         beaconIntervalRef.current = setInterval(() => {
-          if (roomRef.current !== roomId) {
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) {
             clearInterval(beaconIntervalRef.current);
+            beaconIntervalRef.current = null;
             return;
           }
           if (isPublicRef.current) {
-             const activePeerIds = Object.keys(peerNamesRef.current);
-             const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
-              const dVal = roomId.startsWith('bloom-') ? roomId : `bloom-${roomId}`;
-              const beaconEvent = {
-                kind: 30311,
-                created_at: Math.floor(Date.now() / 1000),
-                tags: [
-                  ['d', dVal],
-                  ['title', `Bloom Room: ${activeRoomName}`],
-                  ['status', 'live'],
-                  ['t', 'music'],
-                  ['p', nostrPk, 'host']
-                ],
-                content: JSON.stringify({ 
-                  roomId, 
-                  roomName: activeRoomName,
-                  hostName: peerNamesRef.current[nostrPk] || displayName,
-                  currentTrack: stateProxy.store['currentTrack'],
-                  activePeers: activePeerIds.length, 
-                  hostPk: nostrPk 
-                })
-              };
-              publishSigned(beaconEvent);
-              console.log(`[Nostr] Heartbeat beacon (NIP-53) published to pool.`);
+            const activePeerIds = Object.keys(peerNamesRef.current);
+            const activeRoomName = stateProxy.store['roomName'] || roomName || 'Bloom Party';
+            const dVal = nextRoomId.startsWith('bloom-') ? nextRoomId : `bloom-${nextRoomId}`;
+            const beaconEvent = {
+              kind: 30311,
+              created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, `beacon:${dVal}`),
+              tags: [
+                ['d', dVal],
+                ['title', `Bloom Room: ${activeRoomName}`],
+                ['status', 'live'],
+                ['t', 'music'],
+                ['p', nostrPk, 'host'],
+              ],
+              content: JSON.stringify({
+                roomId: nextRoomId,
+                roomName: activeRoomName,
+                hostName: peerNamesRef.current[nostrPk] || displayName,
+                currentTrack: stateProxy.store['currentTrack'],
+                activePeers: activePeerIds.length || 1,
+                hostPk: nostrPk,
+              }),
+            };
+            publishSigned(beaconEvent);
           }
         }, 30000);
-
       } else {
-        // Send join intent in a loop until we get connected (Host acks by setting our peer_name)
         const sendJoin = () => {
-          console.log(`[Nostr] Sending Join Intent (30000) to host PK: ${hostIdRef.current}`);
-          const joinTags = [['d', `join-${roomId}`]];
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) return;
+          const joinDTag = `join-${nextRoomId}`;
+          const joinTags = [['d', joinDTag]];
           if (hostIdRef.current) {
             joinTags.push(['p', hostIdRef.current]);
           }
           publishSigned({
             kind: 30000,
-            created_at: Math.floor(Date.now() / 1000),
+            created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, joinDTag),
             tags: joinTags,
-            content: JSON.stringify({ displayName })
+            content: JSON.stringify({ displayName, ts: Date.now() }),
           });
         };
 
-        sendJoin(); // Try immediately
-        
+        sendJoin();
+
         joinIntervalRef.current = setInterval(() => {
-          if (roomRef.current !== roomId) {
+          if (sessionGenRef.current !== mySessionGen || roomRef.current !== nextRoomId) {
             clearInterval(joinIntervalRef.current);
+            joinIntervalRef.current = null;
             return;
           }
           if (statusRef.current === 'initializing') {
-            console.log(`[Nostr] Re-sending join intent... (Retry #, Still initializing)`);
             sendJoin();
           } else {
-            console.log(`[Nostr] Peer connected or failed! Stopping join intent loop.`);
             clearInterval(joinIntervalRef.current);
+            joinIntervalRef.current = null;
           }
-        }, 8000);
-        
-        // Fallback timeout
-        setTimeout(() => {
-          if (joinIntervalRef.current) clearInterval(joinIntervalRef.current);
-          if (statusRef.current === 'initializing') {
+        }, JOIN_RETRY_INTERVAL_MS);
+
+        joinTimeoutRef.current = setTimeout(() => {
+          if (joinIntervalRef.current) {
+            clearInterval(joinIntervalRef.current);
+            joinIntervalRef.current = null;
+          }
+          if (sessionGenRef.current === mySessionGen && roomRef.current === nextRoomId && statusRef.current === 'initializing') {
             setStatusWrapped('failed');
           }
-        }, 30000);
-      }
+        }, JOIN_TIMEOUT_MS);
 
+        // Best-effort leave intent if non-host listener closes tab without clicking Leave
+        const handleUnload = () => {
+          if (roomRef.current === nextRoomId && !isHostRef.current && skRef.current && skRef.current !== 'extension') {
+            try {
+              const myName = peerNamesRef.current[nostrPk] || localStorage.getItem('bloom_name') || 'A user';
+              const leaveTags = [['d', `leave-${nextRoomId}`]];
+              if (hostIdRef.current) leaveTags.push(['p', hostIdRef.current]);
+              const ev = signEvent({
+                kind: 30000,
+                created_at: nextMonotonicCreatedAt(lastCreatedAtRef.current, `leave-${nextRoomId}`),
+                tags: leaveTags,
+                content: JSON.stringify({ displayName: myName, ts: Date.now() }),
+              }, skRef.current);
+              pool.publish(relaysRef.current, ev);
+            } catch (e) {}
+          }
+        };
+        window.addEventListener('pagehide', handleUnload);
+        window.addEventListener('beforeunload', handleUnload);
+        unloadCleanupRef.current = () => {
+          window.removeEventListener('pagehide', handleUnload);
+          window.removeEventListener('beforeunload', handleUnload);
+        };
+      }
     } catch (err) {
       console.error('Nostr Init Error:', err);
       setStatusWrapped('failed');
     }
-  }, [stopP2P]);
+  }, [publishSigned, setStatusWrapped, stopP2P]);
+
+  // Clean up on provider unmount
+  useEffect(() => {
+    return () => {
+      clearAllTimers();
+      if (unloadCleanupRef.current) {
+        try { unloadCleanupRef.current(); } catch (e) {}
+      }
+      if (subRef.current) {
+        try { subRef.current.close(); } catch (e) {}
+      }
+    };
+  }, [clearAllTimers]);
 
   const getConnectedRelays = useCallback(() => relaysRef.current, []);
 
-  const isHostActive = Boolean(isHost || isHostRef.current || (peerId && peerRoles[peerId] === 'owner'));
+  const isHostActive = Boolean(isHost || isHostRef.current || (peerId && peerRoles[peerId] === ROLES.OWNER));
 
   const contextValue = React.useMemo(() => ({
-    helia: null, orbitdb: null, stateDb: stateDbReady, chatDb: chatDbReady, 
-    status, peerId, hostId: hostIdRef.current || hostId, peers, peerNames, peerRoles, isHost: isHostActive, roomId, initP2P, stopP2P, getConnectedRelays, deleteRoom
+    helia: null,
+    orbitdb: null,
+    stateDb: stateDbReady,
+    chatDb: chatDbReady,
+    status,
+    peerId,
+    hostId: hostIdRef.current || hostId,
+    peers,
+    peerNames,
+    peerRoles,
+    isHost: isHostActive,
+    roomId,
+    initP2P,
+    stopP2P,
+    getConnectedRelays,
+    deleteRoom,
   }), [stateDbReady, chatDbReady, status, peerId, hostId, peers, peerNames, peerRoles, isHostActive, roomId, initP2P, stopP2P, getConnectedRelays, deleteRoom]);
 
   return (
